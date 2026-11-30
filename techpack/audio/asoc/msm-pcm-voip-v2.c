@@ -708,6 +708,7 @@ static int msm_pcm_playback_prepare(struct snd_pcm_substream *substream)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct voip_drv_info *prtd = runtime->private_data;
+	unsigned long dsp_flags;
 
 	prtd->play_samp_rate = runtime->rate;
 	prtd->pcm_size = snd_pcm_lib_buffer_bytes(substream);
@@ -716,6 +717,11 @@ static int msm_pcm_playback_prepare(struct snd_pcm_substream *substream)
 	prtd->pcm_playback_buf_pos = 0;
 	prtd->playback_prepare = 1;
 
+	/* Return DL packets left queued by a stopped stream */
+	spin_lock_irqsave(&prtd->dsp_lock, dsp_flags);
+	list_splice_tail_init(&prtd->in_queue, &prtd->free_in_queue);
+	spin_unlock_irqrestore(&prtd->dsp_lock, dsp_flags);
+
 	return 0;
 }
 
@@ -723,6 +729,7 @@ static int msm_pcm_capture_prepare(struct snd_pcm_substream *substream)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct voip_drv_info *prtd = runtime->private_data;
+	unsigned long dsp_flags;
 	int ret = 0;
 
 	prtd->cap_samp_rate = runtime->rate;
@@ -731,6 +738,11 @@ static int msm_pcm_capture_prepare(struct snd_pcm_substream *substream)
 	prtd->pcm_capture_irq_pos = 0;
 	prtd->pcm_capture_buf_pos = 0;
 	prtd->capture_prepare = 1;
+
+	/* Drop UL packets left queued by a stopped stream */
+	spin_lock_irqsave(&prtd->dsp_ul_lock, dsp_flags);
+	list_splice_tail_init(&prtd->out_queue, &prtd->free_out_queue);
+	spin_unlock_irqrestore(&prtd->dsp_ul_lock, dsp_flags);
 	return ret;
 }
 
