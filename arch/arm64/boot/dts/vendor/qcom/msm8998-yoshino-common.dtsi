@@ -594,13 +594,13 @@
 		sim1_det {
 			label = "sim-detection";
 			gpios = <&tlmm 112 GPIO_ACTIVE_LOW>;
-			debounce-interval = <10>;
+			debounce-interval = <500>;
 		};
 
 		sim2_det {
 			label = "sim2-detection";
 			gpios = <&tlmm 63 GPIO_ACTIVE_LOW>;
-			debounce-interval = <10>;
+			debounce-interval = <500>;
 		};
 	};
 

@@ -11,6 +11,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/extcon-provider.h>
 #include <linux/gpio.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
@@ -22,12 +23,21 @@
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/slab.h>
-#include <linux/switch.h>
 #include <linux/sysfs.h>
 #include <linux/types.h>
 #include "sim_detect.h"
 
 #define SIM_DETECT_DEV_NAME "sim_detect"
+
+/* 啟用中的 SIM 卡槽（bit n 對應第 n 個偵測腳位），由使用者空間依單／雙卡寫入 */
+static unsigned int slot_mask = 0x3;
+module_param(slot_mask, uint, 0644);
+MODULE_PARM_DESC(slot_mask, "Bit mask of the SIM slots to report");
+
+static const unsigned int sim_detect_cable[] = {
+	EXTCON_MECHANICAL,
+	EXTCON_NONE,
+};
 
 struct sim_detect_event_data {
 	const struct sim_detect_gpio_event *event;
@@ -40,7 +50,7 @@ struct sim_detect_event_data {
 struct sim_detect_drvdata {
 	struct device *dev;
 	struct pinctrl *key_pinctrl;
-	struct switch_dev sim_detect;
+	struct extcon_dev *edev;
 	struct mutex lock;
 	atomic_t detection_in_progress;
 	unsigned int n_events;
@@ -48,15 +58,9 @@ struct sim_detect_drvdata {
 	struct sim_detect_event_data data[0];
 };
 
-enum sim_detect_switch_state {
-	SWITCH_OFF,
-	SWITCH_ON,
-};
-
-enum sim_report_state {
-	NOTHING_HAPPENED = 0,
-	SIM_REMOVED = 1,
-	SIM_INSERTED = 2,
+enum sim_detect_gpio_state {
+	SIM_PRESENT,
+	SIM_ABSENT,
 };
 
 static int sim_detect_gpio_read(struct sim_detect_drvdata *ddata)
@@ -68,32 +72,36 @@ static int sim_detect_gpio_read(struct sim_detect_drvdata *ddata)
 		gpio_state +=
 			(gpio_get_value_cansleep(ddata->data[i].event->gpio)
 			 ^ ddata->data[i].event->active_low ?
-			SWITCH_ON : SWITCH_OFF) << i;
+			SIM_ABSENT : SIM_PRESENT) << i;
 	return gpio_state;
 }
 
-static void sim_detect_report_switch_event(struct sim_detect_drvdata *ddata)
+static void sim_detect_report_event(struct sim_detect_drvdata *ddata)
 {
-	int new_state = 0;
-	int report_state = NOTHING_HAPPENED;
+	unsigned int new_state, inserted, removed;
 
 	mutex_lock(&ddata->lock);
 
 	new_state = sim_detect_gpio_read(ddata);
-	dev_dbg(ddata->dev, "%s: current value(%d) new value(%d)\n",
+	dev_dbg(ddata->dev, "%s: current value(%u) new value(%u)\n",
 		__func__, ddata->current_state, new_state);
 
-	if (new_state == ddata->current_state)
+	/* 偵測值的位元為 1 代表該卡槽沒有 SIM */
+	inserted = ddata->current_state & ~new_state & slot_mask;
+	removed = new_state & ~ddata->current_state & slot_mask;
+	ddata->current_state = new_state;
+
+	if (!inserted && !removed)
 		goto skip_report;
 
-	if (new_state < ddata->current_state)
-		report_state = SIM_REMOVED;
-	else if (new_state > ddata->current_state)
-		report_state = SIM_INSERTED;
-
-	dev_info(ddata->dev, "%s: report (%d)\n", __func__, report_state);
-	switch_set_state(&ddata->sim_detect, report_state);
-	ddata->current_state = new_state;
+	dev_info(ddata->dev, "%s: inserted(0x%x) removed(0x%x)\n",
+		__func__, inserted, removed);
+	/*
+	 * 狀態 1 為插入、0 為拔出。連續兩次同方向的事件也要通知，
+	 * 所以用一定會送出 uevent 的 extcon_sync()。
+	 */
+	extcon_set_state(ddata->edev, EXTCON_MECHANICAL, !!inserted);
+	extcon_sync(ddata->edev, EXTCON_MECHANICAL);
 
 skip_report:
 	mutex_unlock(&ddata->lock);
@@ -199,7 +207,7 @@ static void sim_detect_det_work(struct work_struct *work)
 						struct sim_detect_drvdata,
 						data[event->index]);
 
-	sim_detect_report_switch_event(ddata);
+	sim_detect_report_event(ddata);
 
 	atomic_set(&ddata->detection_in_progress, 0);
 }
@@ -316,17 +324,18 @@ static void sim_detect_remove_event(struct sim_detect_event_data *edata)
 		gpio_free(edata->event->gpio);
 }
 
-static int sim_detect_set_switch_device(struct sim_detect_drvdata *ddata)
+static int sim_detect_set_extcon_device(struct sim_detect_drvdata *ddata)
 {
-	int error = 0;
+	int error;
 
-	ddata->sim_detect.name = SIM_DETECT_DEV_NAME;
-	ddata->sim_detect.state = SWITCH_OFF;
-	error = switch_dev_register(&ddata->sim_detect);
-	if (error) {
-		dev_err(ddata->dev, "%s cannot regist lid(%d)\n",
+	ddata->edev = devm_extcon_dev_allocate(ddata->dev, sim_detect_cable);
+	if (IS_ERR(ddata->edev))
+		return PTR_ERR(ddata->edev);
+
+	error = devm_extcon_dev_register(ddata->dev, ddata->edev);
+	if (error)
+		dev_err(ddata->dev, "%s cannot register extcon(%d)\n",
 			__func__, error);
-	}
 	return error;
 }
 
@@ -393,12 +402,9 @@ static int sim_detect_probe(struct platform_device *pdev)
 		}
 	}
 
-	error = sim_detect_set_switch_device(ddata);
-	if (error) {
-		dev_err(ddata->dev, "%s cannot set switch dev(%d)\n",
-			__func__, error);
-		goto fail_set_switch;
-	}
+	error = sim_detect_set_extcon_device(ddata);
+	if (error)
+		goto fail_set_extcon;
 
 	error = device_create_file(ddata->dev, sim_state_attr);
 	if (error) {
@@ -426,8 +432,7 @@ static int sim_detect_probe(struct platform_device *pdev)
 fail_setup_event:
 	device_remove_file(ddata->dev, sim_state_attr);
 fail_device_create_file:
-	switch_dev_unregister(&ddata->sim_detect);
-fail_set_switch:
+fail_set_extcon:
 	if (ddata->key_pinctrl) {
 		set_state =
 		pinctrl_lookup_state(ddata->key_pinctrl,
@@ -453,7 +458,6 @@ static int sim_detect_remove(struct platform_device *pdev)
 	struct sim_detect_drvdata *ddata = platform_get_drvdata(pdev);
 
 	device_remove_file(ddata->dev, sim_state_attr);
-	switch_dev_unregister(&ddata->sim_detect);
 	mutex_destroy(&ddata->lock);
 	for (i = 0; i < ddata->n_events; i++)
 		sim_detect_remove_event(&ddata->data[i]);
