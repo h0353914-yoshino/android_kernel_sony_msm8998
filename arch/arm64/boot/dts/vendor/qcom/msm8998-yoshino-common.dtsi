@@ -632,6 +632,8 @@
 		startup-delay-us = <0>;
 		enable-active-high;
 		gpio = <&pmi8998_gpios 1 0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_vio_en_default>;
 	};
 
 	cam_vdig_front_verg: cam_vdig_front_verg {
@@ -1388,6 +1390,17 @@
 };
 
 &pmi8998_gpios {
+	/*
+	 * GPIO_1: MAIN_CAM_PWR_IO_EN, the enable of cam_vio_verg.
+	 * The legacy qcom,src-sel properties are ignored by pinctrl-spmi-gpio,
+	 * so select the normal GPIO function explicitly.
+	 */
+	cam_vio_en_default: cam_vio_en_default {
+		pins = "gpio1";
+		function = "normal";
+		output-low;
+	};
+
 	/* GPIO_1: NC */
 	gpio@c000 {
 		qcom,master-en = <0>;           /* Disable */
