@@ -354,71 +354,73 @@
 			reg-names = "lpg-base", "lut-base";
 			#pwm-cells = <2>;
 			qcom,num-lpg-channels = <6>;
-			qcom,lut-patterns = <0 10 20 30 40 50 60 70 80 90 100
-						90 80 70 60 50 40 30 20 10 0>;
+			qcom,lut-patterns = <0 0 1 2 3 5 7 9 12 15 19 23
+						27 32 37 43 48 55 61 68 76 83 91 100
+						91 83 76 68 61 55 48 43 37 32 27 23
+						19 15 12 9 7 5 3 2 1 0 0>;
 
 			lpg1 {
 				qcom,lpg-chan-id = <1>;
-				qcom,ramp-step-ms = <100>;
+				qcom,ramp-step-ms = <50>;
 				qcom,ramp-pause-hi-count = <2>;
-				qcom,ramp-pause-lo-count = <2>;
+				qcom,ramp-pause-lo-count = <6>;
 				qcom,ramp-low-index = <0>;
-				qcom,ramp-high-index = <20>;
+				qcom,ramp-high-index = <46>;
 				qcom,ramp-from-low-to-high;
 				qcom,ramp-pattern-repeat;
 			};
 
 			lpg2 {
 				qcom,lpg-chan-id = <2>;
-				qcom,ramp-step-ms = <100>;
+				qcom,ramp-step-ms = <50>;
 				qcom,ramp-pause-hi-count = <2>;
-				qcom,ramp-pause-lo-count = <2>;
+				qcom,ramp-pause-lo-count = <6>;
 				qcom,ramp-low-index = <0>;
-				qcom,ramp-high-index = <20>;
+				qcom,ramp-high-index = <46>;
 				qcom,ramp-from-low-to-high;
 				qcom,ramp-pattern-repeat;
 			};
 
 			lpg3 {
 				qcom,lpg-chan-id = <3>;
-				qcom,ramp-step-ms = <100>;
+				qcom,ramp-step-ms = <50>;
 				qcom,ramp-pause-hi-count = <2>;
-				qcom,ramp-pause-lo-count = <2>;
+				qcom,ramp-pause-lo-count = <6>;
 				qcom,ramp-low-index = <0>;
-				qcom,ramp-high-index = <20>;
+				qcom,ramp-high-index = <46>;
 				qcom,ramp-from-low-to-high;
 				qcom,ramp-pattern-repeat;
 			};
 
 			lpg4 {
 				qcom,lpg-chan-id = <4>;
-				qcom,ramp-step-ms = <100>;
+				qcom,ramp-step-ms = <50>;
 				qcom,ramp-pause-hi-count = <2>;
-				qcom,ramp-pause-lo-count = <2>;
+				qcom,ramp-pause-lo-count = <6>;
 				qcom,ramp-low-index = <0>;
-				qcom,ramp-high-index = <20>;
+				qcom,ramp-high-index = <46>;
 				qcom,ramp-from-low-to-high;
 				qcom,ramp-pattern-repeat;
 			};
 
 			lpg5 {
 				qcom,lpg-chan-id = <5>;
-				qcom,ramp-step-ms = <100>;
+				qcom,ramp-step-ms = <50>;
 				qcom,ramp-pause-hi-count = <2>;
-				qcom,ramp-pause-lo-count = <2>;
+				qcom,ramp-pause-lo-count = <6>;
 				qcom,ramp-low-index = <0>;
-				qcom,ramp-high-index = <20>;
+				qcom,ramp-high-index = <46>;
 				qcom,ramp-from-low-to-high;
 				qcom,ramp-pattern-repeat;
 			};
 
 			lpg6 {
 				qcom,lpg-chan-id = <6>;
-				qcom,ramp-step-ms = <100>;
+				qcom,ramp-step-ms = <50>;
 				qcom,ramp-pause-hi-count = <2>;
-				qcom,ramp-pause-lo-count = <2>;
+				qcom,ramp-pause-lo-count = <6>;
 				qcom,ramp-low-index = <0>;
-				qcom,ramp-high-index = <20>;
+				qcom,ramp-high-index = <46>;
 			};
 		};
 
