@@ -350,7 +350,7 @@
 
 		pmi8998_pwms: qcom,pwms@b100 {
 			compatible = "qcom,pwm-lpg";
-			reg = <0xb100 0x700>, <0xb042 0x7e>;
+			reg = <0xb100 0x700>, <0xb000 0x100>;
 			reg-names = "lpg-base", "lut-base";
 			#pwm-cells = <2>;
 			qcom,num-lpg-channels = <6>;
