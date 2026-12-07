@@ -21,6 +21,7 @@
 #include <linux/memblock.h>
 #include <linux/sort.h>
 #include <linux/kmemleak.h>
+#include <linux/jhash.h>
 #include <linux/sched.h>
 #include <uapi/linux/sched/types.h>
 #include <linux/sched/clock.h>
@@ -2514,6 +2515,36 @@ static int __overlay_secure_ctrl(struct msm_fb_data_type *mfd)
 	return ret;
 }
 
+/*
+ * Signature of the pipe to mixer configuration of the next frame: which
+ * pipes and rectangles are staged, on which mixer and stage, and how they
+ * are blended. Positions and buffers are left out, so it only changes when
+ * the pipes are reassigned.
+ */
+static u32 __overlay_pipe_cfg_sig(struct mdss_overlay_private *mdp5_data)
+{
+	struct mdss_mdp_pipe *pipe;
+	u32 sig = 0;
+
+	list_for_each_entry(pipe, &mdp5_data->pipes_used, list) {
+		u32 key[4];
+
+		key[0] = pipe->num | (pipe->multirect.num << 8) |
+			(pipe->multirect.mode << 12) |
+			(pipe->is_right_blend << 16) |
+			(!!(pipe->flags & MDP_SOLID_FILL) << 17);
+		key[1] = pipe->mixer_stage | (pipe->blend_op << 8);
+		key[2] = (pipe->mixer_left ? pipe->mixer_left->num + 1 : 0) |
+			((pipe->mixer_right ? pipe->mixer_right->num + 1 : 0)
+			 << 8);
+		key[3] = pipe->src_fmt ? pipe->src_fmt->format : 0;
+		/* the list order is not stable, so combine order-independently */
+		sig += jhash2(key, ARRAY_SIZE(key), 0);
+	}
+
+	return sig;
+}
+
 int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 				struct mdp_display_commit *data)
 {
@@ -2522,6 +2553,7 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 	struct mdss_mdp_ctl *ctl = mfd_to_ctl(mfd);
 	int ret = 0;
 	struct mdss_mdp_commit_cb commit_cb;
+	u32 pipe_cfg_sig;
 
 	if (!ctl || !ctl->mixer_left)
 		return -ENODEV;
@@ -2562,8 +2594,21 @@ int mdss_mdp_overlay_kickoff(struct msm_fb_data_type *mfd,
 	mdss_mdp_check_ctl_reset_status(ctl);
 	__validate_and_set_roi(mfd, data);
 
-	if (ctl->ops.wait_pingpong && mdp5_data->mdata->serialize_wait4pp)
+	/*
+	 * Only command mode panels have wait_pingpong. Some SSPP and mixer
+	 * registers are not double buffered, so programming the pipes while
+	 * the previous frame is still being transferred makes them take
+	 * effect in the middle of that frame. That is harmless while every
+	 * pipe keeps its role, but when the pipes are reassigned (e.g. a DMA
+	 * pipe moving from a small layer to a full screen dim layer) the
+	 * panel shows a corrupted frame. Waiting on every frame costs frames
+	 * at high layer counts, so only wait when the configuration changes.
+	 */
+	pipe_cfg_sig = __overlay_pipe_cfg_sig(mdp5_data);
+	if (ctl->ops.wait_pingpong && (mdp5_data->mdata->serialize_wait4pp ||
+			pipe_cfg_sig != mdp5_data->pipe_cfg_sig))
 		mdss_mdp_display_wait4pingpong(ctl, true);
+	mdp5_data->pipe_cfg_sig = pipe_cfg_sig;
 
 	list_for_each_entry_safe(pipe, tmp, &mdp5_data->pipes_cleanup, list) {
 		mdss_mdp_mixer_pipe_unstage(pipe, pipe->mixer_left);
