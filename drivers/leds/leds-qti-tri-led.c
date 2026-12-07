@@ -469,6 +469,19 @@ static int qpnp_tri_led_hw_init(struct qpnp_tri_led_chip *chip)
 
 	chip->subtype = val;
 
+	/*
+	 * The bootloader may leave an LED lit (e.g. the red charging
+	 * indicator when booting with a charger attached). Every LED class
+	 * device starts with brightness 0, so userspace never turns it off.
+	 * Start from a known state that matches the LED class devices.
+	 */
+	rc = qpnp_tri_led_masked_write(chip, TRILED_REG_EN_CTL,
+					TRILED_EN_CTL_MASK, 0);
+	if (rc < 0) {
+		dev_err(chip->dev, "Disable LEDs failed, rc=%d\n", rc);
+		return rc;
+	}
+
 	return 0;
 }
 
