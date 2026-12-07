@@ -951,6 +951,7 @@ struct mdss_overlay_private {
 	struct list_head rot_proc_list;
 	bool mixer_swap;
 	u32 resources_state;
+	u32 pipe_cfg_sig;
 
 	/* list of buffers that can be reused */
 	struct list_head bufs_chunks;
