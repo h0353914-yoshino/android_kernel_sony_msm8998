@@ -3465,10 +3465,6 @@
 	vbus-supply = <&smb2_vbus>;
 };
 
-&lab_regulator {
-	qcom,qpnp-lab-ps-threshold = <20>;
-};
-
 &bcl_sensor {
 	interrupts = <0x2 0x42 0x0 IRQ_TYPE_EDGE_RISING>,
 		     <0x2 0x42 0x2 IRQ_TYPE_EDGE_RISING>;
