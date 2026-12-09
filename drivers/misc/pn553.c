@@ -87,6 +87,7 @@
 struct pn544_dev    {
     wait_queue_head_t   read_wq;
     struct mutex        read_mutex;
+    struct mutex        write_mutex;
     struct i2c_client   *client;
     struct miscdevice   pn544_device;
     unsigned int        ven_gpio;
@@ -107,6 +108,13 @@ struct pn544_dev    {
     long                nfc_service_pid; /*used to signal the nfc the nfc service */
     chip_pwr_scheme_t   chip_pwr_scheme;
     unsigned int        secure_timer_cnt;
+    /*
+     * I2C transfer buffers. The controller may DMA from/to them, so they
+     * must not live on the (vmapped) stack, and each gets its own cache
+     * lines. Protected by read_mutex and write_mutex respectively.
+     */
+    char                read_buf[MAX_BUFFER_SIZE] ____cacheline_aligned;
+    char                write_buf[MAX_BUFFER_SIZE] ____cacheline_aligned;
 };
 
 static bool  sIsWakeLocked = false;
@@ -150,7 +158,6 @@ static ssize_t pn544_dev_read(struct file *filp, char __user *buf,
         size_t count, loff_t *offset)
 {
     struct pn544_dev *pn544_dev = filp->private_data;
-    char tmp[MAX_BUFFER_SIZE];
     int ret;
 
     if (count > MAX_BUFFER_SIZE)
@@ -187,12 +194,11 @@ static ssize_t pn544_dev_read(struct file *filp, char __user *buf,
     }
 
     /* Read data */
-    ret = i2c_master_recv(pn544_dev->client, tmp, count);
+    ret = i2c_master_recv(pn544_dev->client, pn544_dev->read_buf, count);
     if (sIsWakeLocked == true) {
         pm_relax(&pn544_dev->client->dev);
         sIsWakeLocked = false;
     }
-    mutex_unlock(&pn544_dev->read_mutex);
 
     /* pn544 seems to be slow in handling I2C read requests
      * so add 1ms delay after recv operation */
@@ -202,18 +208,19 @@ static ssize_t pn544_dev_read(struct file *filp, char __user *buf,
 
     if (ret < 0) {
         pr_err("%s: i2c_master_recv returned %d\n", __func__, ret);
-        return ret;
+        goto fail;
     }
     if (ret > count) {
         pr_err("%s: received too many bytes from i2c (%d)\n",
                 __func__, ret);
-        return -EIO;
+        ret = -EIO;
+        goto fail;
     }
-    if (copy_to_user(buf, tmp, ret)) {
+    /* read_buf is shared, so copy it out before dropping read_mutex */
+    if (copy_to_user(buf, pn544_dev->read_buf, ret)) {
         pr_warning("%s : failed to copy to user space\n", __func__);
-        return -EFAULT;
+        ret = -EFAULT;
     }
-    return ret;
 
     fail:
     mutex_unlock(&pn544_dev->read_mutex);
@@ -224,7 +231,6 @@ static ssize_t pn544_dev_write(struct file *filp, const char __user *buf,
         size_t count, loff_t *offset)
 {
     struct pn544_dev  *pn544_dev;
-    char tmp[MAX_BUFFER_SIZE];
     int ret;
 
     pn544_dev = filp->private_data;
@@ -232,14 +238,17 @@ static ssize_t pn544_dev_write(struct file *filp, const char __user *buf,
     if (count > MAX_BUFFER_SIZE)
         count = MAX_BUFFER_SIZE;
 
-    if (copy_from_user(tmp, buf, count)) {
+    mutex_lock(&pn544_dev->write_mutex);
+
+    if (copy_from_user(pn544_dev->write_buf, buf, count)) {
         pr_err("%s : failed to copy from user space\n", __func__);
-        return -EFAULT;
+        ret = -EFAULT;
+        goto out;
     }
 
     pr_debug("%s : writing %zu bytes.\n", __func__, count);
     /* Write data */
-    ret = i2c_master_send(pn544_dev->client, tmp, count);
+    ret = i2c_master_send(pn544_dev->client, pn544_dev->write_buf, count);
     if (ret != count) {
         pr_err("%s : i2c_master_send returned %d\n", __func__, ret);
         ret = -EIO;
@@ -249,6 +258,8 @@ static ssize_t pn544_dev_write(struct file *filp, const char __user *buf,
      * so add 1ms delay after I2C send oparation */
     udelay(1000);
 
+    out:
+    mutex_unlock(&pn544_dev->write_mutex);
     return ret;
 }
 
@@ -1208,6 +1219,7 @@ static int pn544_probe(struct i2c_client *client,
     /* init mutex and queues */
     init_waitqueue_head(&pn544_dev->read_wq);
     mutex_init(&pn544_dev->read_mutex);
+    mutex_init(&pn544_dev->write_mutex);
     sema_init(&ese_access_sema, 1);
     mutex_init(&pn544_dev->p61_state_mutex);
     spin_lock_init(&pn544_dev->irq_enabled_lock);
@@ -1264,6 +1276,7 @@ static int pn544_probe(struct i2c_client *client,
     misc_deregister(&pn544_dev->pn544_device);
     err_misc_register:
     mutex_destroy(&pn544_dev->read_mutex);
+    mutex_destroy(&pn544_dev->write_mutex);
     mutex_destroy(&pn544_dev->p61_state_mutex);
     kfree(pn544_dev);
     err_exit:
@@ -1293,6 +1306,7 @@ static int pn544_remove(struct i2c_client *client)
     free_irq(client->irq, pn544_dev);
     misc_deregister(&pn544_dev->pn544_device);
     mutex_destroy(&pn544_dev->read_mutex);
+    mutex_destroy(&pn544_dev->write_mutex);
     mutex_destroy(&pn544_dev->p61_state_mutex);
     gpio_free(pn544_dev->irq_gpio);
     gpio_free(pn544_dev->ven_gpio);
