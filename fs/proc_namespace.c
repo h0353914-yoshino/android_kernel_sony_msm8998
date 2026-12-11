@@ -10,6 +10,7 @@
 #include <linux/mnt_namespace.h>
 #include <linux/nsproxy.h>
 #include <linux/security.h>
+#include <linux/susfs.h>
 #include <linux/fs_struct.h>
 #include <linux/sched/task.h>
 
@@ -102,6 +103,11 @@ static int show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)
 	struct super_block *sb = mnt_path.dentry->d_sb;
 	int err;
 
+#ifdef CONFIG_KSU_SUSFS
+	if (READ_ONCE(r->susfs_hidden) && susfs_filter_current())
+		return SEQ_SKIP;
+#endif
+
 	if (sb->s_op->show_devname) {
 		err = sb->s_op->show_devname(m, mnt_path.dentry);
 		if (err)
@@ -137,6 +143,11 @@ static int show_mountinfo(struct seq_file *m, struct vfsmount *mnt)
 	struct super_block *sb = mnt->mnt_sb;
 	struct path mnt_path = { .dentry = mnt->mnt_root, .mnt = mnt };
 	int err;
+
+#ifdef CONFIG_KSU_SUSFS
+	if (READ_ONCE(r->susfs_hidden) && susfs_filter_current())
+		return SEQ_SKIP;
+#endif
 
 	seq_printf(m, "%i %i %u:%u ", r->mnt_id, r->mnt_parent->mnt_id,
 		   MAJOR(sb->s_dev), MINOR(sb->s_dev));
@@ -201,6 +212,11 @@ static int show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
 	struct path mnt_path = { .dentry = mnt->mnt_root, .mnt = mnt };
 	struct super_block *sb = mnt_path.dentry->d_sb;
 	int err;
+
+#ifdef CONFIG_KSU_SUSFS
+	if (READ_ONCE(r->susfs_hidden) && susfs_filter_current())
+		return SEQ_SKIP;
+#endif
 
 	/* device */
 	if (sb->s_op->show_devname) {

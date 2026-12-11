@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/mm.h>
+#include <linux/susfs.h>
 #include <linux/vmacache.h>
 #include <linux/hugetlb.h>
 #include <linux/huge_mm.h>
@@ -421,6 +422,10 @@ done:
 
 static int show_map(struct seq_file *m, void *v)
 {
+	if (susfs_hidden_map(v)) {
+		m_cache_vma(m, v);
+		return SEQ_SKIP;
+	}
 	show_map_vma(m, v);
 	m_cache_vma(m, v);
 	return 0;
@@ -847,6 +852,10 @@ static int show_smap(struct seq_file *m, void *v)
 	struct vm_area_struct *vma = v;
 	struct mem_size_stats mss;
 
+	if (susfs_hidden_map(vma)) {
+		m_cache_vma(m, vma);
+		return SEQ_SKIP;
+	}
 	memset(&mss, 0, sizeof(mss));
 
 	smap_gather_stats(vma, &mss);
@@ -882,7 +891,7 @@ static int show_smaps_rollup(struct seq_file *m, void *v)
 	struct mem_size_stats mss;
 	struct mm_struct *mm;
 	struct vm_area_struct *vma;
-	unsigned long last_vma_end = 0;
+	unsigned long first_vma_start = 0, last_vma_end = 0;
 	int ret = 0;
 
 	priv->task = get_proc_task(priv->inode);
@@ -904,12 +913,15 @@ static int show_smaps_rollup(struct seq_file *m, void *v)
 	hold_task_mempolicy(priv);
 
 	for (vma = priv->mm->mmap; vma; vma = vma->vm_next) {
+		if (susfs_hidden_map(vma))
+			continue;
+		if (!last_vma_end)
+			first_vma_start = vma->vm_start;
 		smap_gather_stats(vma, &mss);
 		last_vma_end = vma->vm_end;
 	}
 
-	show_vma_header_prefix(m, priv->mm->mmap ? priv->mm->mmap->vm_start : 0,
-			       last_vma_end, 0, 0, 0, 0);
+	show_vma_header_prefix(m, first_vma_start, last_vma_end, 0, 0, 0, 0);
 	seq_pad(m, ' ');
 	seq_puts(m, "[rollup]\n");
 
@@ -1303,6 +1315,22 @@ static int add_to_pagemap(unsigned long addr, pagemap_entry_t *pme,
 	return 0;
 }
 
+#ifdef CONFIG_KSU_SUSFS
+static int pagemap_susfs_hole(unsigned long addr, unsigned long end,
+			     struct pagemapread *pm)
+{
+	pagemap_entry_t pme = make_pme(0, 0);
+	int err;
+
+	for (; addr < end; addr += PAGE_SIZE) {
+		err = add_to_pagemap(addr, &pme, pm);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+#endif
+
 static int pagemap_pte_hole(unsigned long start, unsigned long end,
 				struct mm_walk *walk)
 {
@@ -1331,7 +1359,7 @@ static int pagemap_pte_hole(unsigned long start, unsigned long end,
 			break;
 
 		/* Addresses in the VMA. */
-		if (vma->vm_flags & VM_SOFTDIRTY)
+		if ((vma->vm_flags & VM_SOFTDIRTY) && !susfs_hidden_map(vma))
 			pme = make_pme(0, PM_SOFT_DIRTY);
 		for (; addr < min(end, vma->vm_end); addr += PAGE_SIZE) {
 			err = add_to_pagemap(addr, &pme, pm);
@@ -1391,6 +1419,10 @@ static int pagemap_pmd_range(pmd_t *pmdp, unsigned long addr, unsigned long end,
 	pte_t *pte, *orig_pte;
 	int err = 0;
 
+#ifdef CONFIG_KSU_SUSFS
+	if (susfs_hidden_map(vma))
+		return pagemap_susfs_hole(addr, end, pm);
+#endif
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 	ptl = pmd_trans_huge_lock(pmdp, vma);
 	if (ptl) {
@@ -1486,6 +1518,10 @@ static int pagemap_hugetlb_range(pte_t *ptep, unsigned long hmask,
 	int err = 0;
 	pte_t pte;
 
+#ifdef CONFIG_KSU_SUSFS
+	if (susfs_hidden_map(vma))
+		return pagemap_susfs_hole(addr, end, pm);
+#endif
 	if (vma->vm_flags & VM_SOFTDIRTY)
 		flags |= PM_SOFT_DIRTY;
 
@@ -2186,6 +2222,10 @@ static int show_numa_map(struct seq_file *m, void *v)
 
 	if (!mm)
 		return 0;
+	if (susfs_hidden_map(vma)) {
+		m_cache_vma(m, vma);
+		return SEQ_SKIP;
+	}
 
 	/* Ensure we start with an empty set of numa_maps statistics. */
 	memset(md, 0, sizeof(*md));

@@ -4,6 +4,7 @@
  */
 #include <linux/export.h>
 #include <linux/fs.h>
+#include <linux/susfs.h>
 #include <linux/mm.h>
 #include <linux/backing-dev.h>
 #include <linux/hash.h>
@@ -567,6 +568,10 @@ static void evict(struct inode *inode)
 	 */
 	inode_wait_for_writeback(inode);
 
+#ifdef CONFIG_KSU_SUSFS
+	if (!inode->i_nlink)
+		susfs_forget_inode(inode);
+#endif
 	if (op->evict_inode) {
 		op->evict_inode(inode);
 	} else {

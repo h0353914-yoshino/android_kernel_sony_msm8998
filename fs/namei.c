@@ -21,6 +21,7 @@
 #include <linux/slab.h>
 #include <linux/fs.h>
 #include <linux/namei.h>
+#include <linux/susfs.h>
 #include <linux/pagemap.h>
 #include <linux/fsnotify.h>
 #include <linux/personality.h>
@@ -1863,6 +1864,12 @@ enum {WALK_FOLLOW = 1, WALK_MORE = 2};
 static inline int step_into(struct nameidata *nd, struct path *path,
 			    int flags, struct inode *inode, unsigned seq)
 {
+	if (unlikely(susfs_hidden_inode(inode))) {
+		if (nd->flags & LOOKUP_RCU)
+			return -ECHILD;
+		path_to_nameidata(path, nd);
+		return -ENOENT;
+	}
 	if (!(flags & WALK_MORE) && nd->depth)
 		put_link(nd);
 	if (likely(!d_is_symlink(path->dentry)) ||
@@ -3087,7 +3094,7 @@ static int may_open(const struct path *path, int acc_mode, int flag)
 	struct inode *inode = dentry->d_inode;
 	int error;
 
-	if (!inode)
+	if (!inode || unlikely(susfs_hidden_inode(inode)))
 		return -ENOENT;
 
 	switch (inode->i_mode & S_IFMT) {
@@ -3299,6 +3306,10 @@ static int lookup_open(struct nameidata *nd, struct path *path,
 		dentry = NULL;
 	}
 	if (dentry->d_inode) {
+		if (unlikely(susfs_hidden_inode(d_backing_inode(dentry)))) {
+			error = -ENOENT;
+			goto out_dput;
+		}
 		/* Cached positive dentry: will open in f_op->open */
 		goto out_no_open;
 	}
@@ -3559,6 +3570,10 @@ finish_open_created:
 	if (error)
 		goto out;
 opened:
+	if (unlikely(susfs_hidden_inode(file_inode(file)))) {
+		error = -ENOENT;
+		goto out;
+	}
 	error = ima_file_check(file, op->acc_mode);
 	if (!error && will_truncate)
 		error = handle_truncate(file);
@@ -3711,6 +3726,26 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 	if (unlikely(filp == ERR_PTR(-ESTALE)))
 		filp = path_openat(&nd, op, flags | LOOKUP_REVAL);
 	restore_nameidata();
+#ifdef CONFIG_KSU_SUSFS
+	if (!IS_ERR(filp) &&
+	    !(op->open_flag & (O_ACCMODE | O_CREAT | O_TRUNC | __O_TMPFILE | O_PATH))) {
+		struct filename *redirect = susfs_redirect_file(file_inode(filp));
+
+		if (IS_ERR(redirect)) {
+			fput(filp);
+			return ERR_CAST(redirect);
+		}
+		if (redirect) {
+			fput(filp);
+			set_nameidata(&nd, AT_FDCWD, redirect);
+			filp = path_openat(&nd, op, flags);
+			if (unlikely(filp == ERR_PTR(-ESTALE)))
+				filp = path_openat(&nd, op, flags | LOOKUP_REVAL);
+			restore_nameidata();
+			putname(redirect);
+		}
+	}
+#endif
 	return filp;
 }
 
