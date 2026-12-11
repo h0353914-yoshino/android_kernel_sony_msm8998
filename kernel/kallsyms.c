@@ -14,6 +14,7 @@
 #include <linux/kallsyms.h>
 #include <linux/init.h>
 #include <linux/seq_file.h>
+#include <linux/susfs.h>
 #include <linux/fs.h>
 #include <linux/kdb.h>
 #include <linux/err.h>
@@ -642,6 +643,11 @@ static int s_show(struct seq_file *m, void *p)
 	if (!iter->name[0])
 		return 0;
 
+#ifdef CONFIG_KSU_SUSFS
+	if ((strstr(iter->name, "ksu_") || !strncmp(iter->name, "susfs_", 6) ||
+	     !strncmp(iter->name, "ksud", 4)) && susfs_filter_current())
+		return SEQ_SKIP;
+#endif
 	value = iter->show_value ? (void *)iter->value : NULL;
 
 	if (iter->module_name[0]) {
