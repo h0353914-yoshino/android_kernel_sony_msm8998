@@ -22,6 +22,9 @@ obj-y +=	no-block.o
 endif
 
 obj-$(CONFIG_PROC_FS) += proc_namespace.o
+obj-$(CONFIG_KSU_SUSFS) += susfs.o
+# KernelSU 的 allowlist 標頭仍有舊式函式宣告。
+CFLAGS_susfs.o += -I$(srctree)/drivers/kernelsu/include -Wno-strict-prototypes
 
 obj-y				+= notify/
 obj-$(CONFIG_EPOLL)		+= eventpoll.o

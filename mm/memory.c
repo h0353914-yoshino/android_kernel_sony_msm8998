@@ -40,6 +40,7 @@
 
 #include <linux/kernel_stat.h>
 #include <linux/mm.h>
+#include <linux/susfs.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/coredump.h>
 #include <linux/sched/numa_balancing.h>
@@ -4477,8 +4478,9 @@ EXPORT_SYMBOL_GPL(generic_access_phys);
  * Access another process' address space as given in mm.  If non-NULL, use the
  * given task for page fault accounting.
  */
-int __access_remote_vm(struct task_struct *tsk, struct mm_struct *mm,
-		unsigned long addr, void *buf, int len, unsigned int gup_flags)
+static int access_remote_vm_common(struct task_struct *tsk, struct mm_struct *mm,
+		unsigned long addr, void *buf, int len, unsigned int gup_flags,
+		bool proc_mem)
 {
 	struct vm_area_struct *vma;
 	void *old_buf = buf;
@@ -4493,6 +4495,13 @@ int __access_remote_vm(struct task_struct *tsk, struct mm_struct *mm,
 		void *maddr;
 		struct page *page = NULL;
 
+#ifdef CONFIG_KSU_SUSFS
+		if (proc_mem) {
+			vma = find_vma(mm, addr);
+			if (vma && addr >= vma->vm_start && susfs_hidden_map(vma))
+				break;
+		}
+#endif
 		ret = get_user_pages_remote(tsk, mm, addr, 1,
 				gup_flags, &page, &vma, NULL);
 		if (ret <= 0) {
@@ -4508,7 +4517,8 @@ int __access_remote_vm(struct task_struct *tsk, struct mm_struct *mm,
 				break;
 			if (vma->vm_ops && vma->vm_ops->access)
 				ret = vma->vm_ops->access(vma, addr, buf,
-							  len, write);
+					proc_mem ? min_t(unsigned long, len, vma->vm_end - addr) : len,
+					write);
 			if (ret <= 0)
 				break;
 			bytes = ret;
@@ -4539,6 +4549,20 @@ int __access_remote_vm(struct task_struct *tsk, struct mm_struct *mm,
 
 	return buf - old_buf;
 }
+
+int __access_remote_vm(struct task_struct *tsk, struct mm_struct *mm,
+		unsigned long addr, void *buf, int len, unsigned int gup_flags)
+{
+	return access_remote_vm_common(tsk, mm, addr, buf, len, gup_flags, false);
+}
+
+#ifdef CONFIG_KSU_SUSFS
+int susfs_access_proc_mem(struct mm_struct *mm, unsigned long addr, void *buf,
+			  int len, unsigned int gup_flags)
+{
+	return access_remote_vm_common(NULL, mm, addr, buf, len, gup_flags, true);
+}
+#endif
 
 /**
  * access_remote_vm - access another process' address space

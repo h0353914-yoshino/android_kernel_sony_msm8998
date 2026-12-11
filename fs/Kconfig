@@ -4,6 +4,14 @@
 
 menu "File systems"
 
+config KSU_SUSFS
+	bool "SUSFS 相容介面"
+	depends on KSU=y && MMU
+	help
+	  提供 SUSFS 的路徑、掛載、檔案狀態、映射檔案規則及相容控制介面。
+	  檔案系統與核心符號視圖可套用到 KernelSU 設為卸載模組的
+	  Android 應用程式。
+
 # Use unaligned word dcache accesses
 config DCACHE_WORD_ACCESS
        bool

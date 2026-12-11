@@ -15,6 +15,7 @@
 #include <linux/security.h>
 #include <linux/cred.h>
 #include <linux/syscalls.h>
+#include <linux/susfs.h>
 #include <linux/pagemap.h>
 #include <linux/compat.h>
 
@@ -113,7 +114,12 @@ int vfs_getattr(const struct path *path, struct kstat *stat,
 	retval = security_inode_getattr(path);
 	if (retval)
 		return retval;
-	return vfs_getattr_nosec(path, stat, request_mask, query_flags);
+	retval = vfs_getattr_nosec(path, stat, request_mask, query_flags);
+#ifdef CONFIG_KSU_SUSFS
+	if (!retval)
+		susfs_spoof_stat(d_backing_inode(path->dentry), stat);
+#endif
+	return retval;
 }
 EXPORT_SYMBOL(vfs_getattr);
 

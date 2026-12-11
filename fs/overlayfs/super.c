@@ -18,6 +18,7 @@
 #include <linux/seq_file.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/exportfs.h>
+#include <linux/susfs.h>
 #include "overlayfs.h"
 
 MODULE_AUTHOR("Miklos Szeredi <miklos@szeredi.hu>");
@@ -307,6 +308,13 @@ static int ovl_statfs(struct dentry *dentry, struct kstatfs *buf)
 	struct path path;
 	int err;
 
+#ifdef CONFIG_KSU_SUSFS
+	if (susfs_filter_current()) {
+		ovl_path_lower(root_dentry, &path);
+		if (path.dentry && path.mnt)
+			return vfs_statfs(&path, buf);
+	}
+#endif
 	ovl_path_real(root_dentry, &path);
 
 	err = vfs_statfs(&path, buf);

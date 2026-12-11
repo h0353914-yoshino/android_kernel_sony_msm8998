@@ -64,6 +64,7 @@
 #include <linux/namei.h>
 #include <linux/mnt_namespace.h>
 #include <linux/mm.h>
+#include <linux/susfs.h>
 #include <linux/swap.h>
 #include <linux/rcupdate.h>
 #include <linux/kallsyms.h>
@@ -847,7 +848,11 @@ static ssize_t mem_rw(struct file *file, char __user *buf,
 			break;
 		}
 
+#ifdef CONFIG_KSU_SUSFS
+		this_len = susfs_access_proc_mem(mm, addr, page, this_len, flags);
+#else
 		this_len = access_remote_vm(mm, addr, page, this_len, flags);
+#endif
 		if (!this_len) {
 			if (!copied)
 				copied = -EIO;
@@ -2234,8 +2239,9 @@ static int map_files_d_revalidate(struct dentry *dentry, unsigned int flags)
 	if (!dname_to_vma_addr(dentry, &vm_start, &vm_end)) {
 		status = mmap_read_lock_killable(mm);
 		if (!status) {
-			exact_vma_exists = !!find_exact_vma(mm, vm_start,
-							    vm_end);
+			struct vm_area_struct *vma = find_exact_vma(mm, vm_start, vm_end);
+
+			exact_vma_exists = vma && !susfs_hidden_map(vma);
 			mmap_read_unlock(mm);
 		}
 	}
@@ -2289,7 +2295,7 @@ static int map_files_get_link(struct dentry *dentry, struct path *path)
 
 	rc = -ENOENT;
 	vma = find_exact_vma(mm, vm_start, vm_end);
-	if (vma && vma->vm_file) {
+	if (vma && vma->vm_file && !susfs_hidden_map(vma)) {
 		*path = vma->vm_file->f_path;
 		path_get(path);
 		rc = 0;
@@ -2389,7 +2395,7 @@ static struct dentry *proc_map_files_lookup(struct inode *dir,
 
 	result = ERR_PTR(-ENOENT);
 	vma = find_exact_vma(mm, vm_start, vm_end);
-	if (!vma)
+	if (!vma || susfs_hidden_map(vma))
 		goto out_no_vma;
 
 	if (vma->vm_file)
@@ -2478,7 +2484,7 @@ proc_map_files_readdir(struct file *file, struct dir_context *ctx)
 		}
 		for (i = 0, vma = mm->mmap, pos = 2; vma;
 				vma = vma->vm_next) {
-			if (!vma->vm_file)
+			if (!vma->vm_file || susfs_hidden_map(vma))
 				continue;
 			if (++pos <= ctx->pos)
 				continue;
@@ -2489,6 +2495,7 @@ proc_map_files_readdir(struct file *file, struct dir_context *ctx)
 			if (flex_array_put(fa, i++, &info, GFP_KERNEL))
 				BUG();
 		}
+		nr_files = i;
 	}
 	mmap_read_unlock(mm);
 	mmput(mm);

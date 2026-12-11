@@ -20,12 +20,40 @@
 #include <linux/syscalls.h>
 #include <linux/unistd.h>
 #include <linux/compat.h>
+#include <linux/susfs.h>
 
 #include <linux/uaccess.h>
+
+#ifdef CONFIG_KSU_SUSFS
+struct susfs_dir_context {
+	struct dir_context ctx;
+	struct dir_context *original;
+	const struct super_block *sb;
+};
+
+static int susfs_filldir(struct dir_context *ctx, const char *name, int len,
+			 loff_t offset, u64 ino, unsigned int type)
+{
+	struct susfs_dir_context *dir =
+		container_of(ctx, struct susfs_dir_context, ctx);
+
+	if (susfs_hidden_ino(dir->sb, ino))
+		return 0;
+	dir->original->pos = ctx->pos;
+	return dir->original->actor(dir->original, name, len, offset, ino, type);
+}
+#endif
 
 int iterate_dir(struct file *file, struct dir_context *ctx)
 {
 	struct inode *inode = file_inode(file);
+#ifdef CONFIG_KSU_SUSFS
+	struct susfs_dir_context susfs = {
+		.ctx.actor = susfs_filldir,
+		.original = ctx,
+		.sb = inode->i_sb,
+	};
+#endif
 	bool shared = false;
 	int res = -ENOTDIR;
 	if (file->f_op->iterate_shared)
@@ -46,11 +74,18 @@ int iterate_dir(struct file *file, struct dir_context *ctx)
 
 	res = -ENOENT;
 	if (!IS_DEADDIR(inode)) {
+#ifdef CONFIG_KSU_SUSFS
+		if (susfs_filter_current())
+			ctx = &susfs.ctx;
+#endif
 		ctx->pos = file->f_pos;
 		if (shared)
 			res = file->f_op->iterate_shared(file, ctx);
 		else
 			res = file->f_op->iterate(file, ctx);
+#ifdef CONFIG_KSU_SUSFS
+		susfs.original->pos = ctx->pos;
+#endif
 		file->f_pos = ctx->pos;
 		fsnotify_access(file);
 		file_accessed(file);

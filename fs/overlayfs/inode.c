@@ -13,6 +13,7 @@
 #include <linux/xattr.h>
 #include <linux/posix_acl.h>
 #include <linux/ratelimit.h>
+#include <linux/susfs.h>
 #include "overlayfs.h"
 
 
@@ -154,6 +155,16 @@ int ovl_getattr(const struct path *path, struct kstat *stat,
 	int err;
 	bool metacopy_blocks = false;
 
+#ifdef CONFIG_KSU_SUSFS
+	if (susfs_filter_current()) {
+		ovl_path_lower(dentry, &realpath);
+		if (realpath.dentry && realpath.mnt) {
+			old_cred = ovl_override_creds(dentry->d_sb);
+			err = vfs_getattr(&realpath, stat, request_mask, flags);
+			goto out;
+		}
+	}
+#endif
 	metacopy_blocks = ovl_is_metacopy_dentry(dentry);
 
 	type = ovl_path_real(dentry, &realpath);

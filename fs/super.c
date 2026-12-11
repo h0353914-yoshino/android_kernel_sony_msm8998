@@ -23,6 +23,7 @@
 
 #include <linux/export.h>
 #include <linux/slab.h>
+#include <linux/susfs.h>
 #include <linux/blkdev.h>
 #include <linux/mount.h>
 #include <linux/security.h>
@@ -464,6 +465,9 @@ void generic_shutdown_super(struct super_block *sb)
 			   sb->s_id);
 		}
 	}
+#ifdef CONFIG_KSU_SUSFS
+	susfs_forget_super(sb);
+#endif
 	spin_lock(&sb_lock);
 	/* should be initialized for __put_super_and_need_restart() */
 	hlist_del_init(&sb->s_instances);

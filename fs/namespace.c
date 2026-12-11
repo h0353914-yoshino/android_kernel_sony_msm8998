@@ -27,6 +27,7 @@
 #include <linux/task_work.h>
 #include <linux/sched/task.h>
 #include <linux/fs_context.h>
+#include <linux/susfs.h>
 
 #include "pnode.h"
 #include "internal.h"
@@ -1063,6 +1064,9 @@ static struct mount *clone_mnt(struct mount *old, struct dentry *root,
 	}
 
 	mnt->mnt.mnt_flags = old->mnt.mnt_flags;
+#ifdef CONFIG_KSU_SUSFS
+	mnt->susfs_hidden = READ_ONCE(old->susfs_hidden);
+#endif
 	mnt->mnt.mnt_flags &= ~(MNT_WRITE_HOLD|MNT_MARKED|MNT_INTERNAL);
 	/* Don't allow unprivileged users to change mount flags */
 	if (flag & CL_UNPRIVILEGED) {
@@ -2285,6 +2289,10 @@ static int do_loopback(struct path *path, const char *old_name,
 	struct path old_path;
 	struct mount *mnt = NULL, *old, *parent;
 	struct mountpoint *mp;
+#ifdef CONFIG_KSU_SUSFS
+	char susfs_target[SUSFS_PATH_LEN];
+	unsigned int susfs_actions = 0;
+#endif
 	int err;
 	if (!old_name || !*old_name)
 		return -EINVAL;
@@ -2296,6 +2304,9 @@ static int do_loopback(struct path *path, const char *old_name,
 	if (mnt_ns_loop(old_path.dentry))
 		goto out;
 
+#ifdef CONFIG_KSU_SUSFS
+	susfs_actions = susfs_auto_bind(&old_path, path, susfs_target);
+#endif
 	mp = lock_mount(path);
 	err = PTR_ERR(mp);
 	if (IS_ERR(mp))
@@ -2328,6 +2339,10 @@ static int do_loopback(struct path *path, const char *old_name,
 	}
 
 	mnt->mnt.mnt_flags &= ~MNT_LOCKED;
+#ifdef CONFIG_KSU_SUSFS
+	if (susfs_actions & SUSFS_BIND_HIDE)
+		mnt->susfs_hidden = true;
+#endif
 
 	err = graft_tree(mnt, parent, mp);
 	if (err) {
@@ -2337,6 +2352,10 @@ static int do_loopback(struct path *path, const char *old_name,
 	}
 out2:
 	unlock_mount(mp);
+#ifdef CONFIG_KSU_SUSFS
+	if (!err && (susfs_actions & SUSFS_BIND_UMOUNT))
+		susfs_auto_umount(susfs_target);
+#endif
 out:
 	path_put(&old_path);
 	return err;
@@ -2637,6 +2656,10 @@ static int do_new_mount_fc(struct fs_context *fc, struct path *mountpoint,
 	if (IS_ERR(mnt))
 		return PTR_ERR(mnt);
 
+#ifdef CONFIG_KSU_SUSFS
+	if (susfs_auto_default(mountpoint))
+		real_mount(mnt)->susfs_hidden = true;
+#endif
 	error = do_add_mount(real_mount(mnt), mountpoint, mnt_flags);
 	if (error < 0)
 		mntput(mnt);
