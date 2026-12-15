@@ -66,6 +66,8 @@ cpufreq_platform_cooling_register(struct cpufreq_policy *policy,
  */
 void cpufreq_cooling_unregister(struct thermal_cooling_device *cdev);
 
+void cpufreq_cooling_refresh_freqs(struct cpufreq_policy *policy);
+
 #else /* !CONFIG_CPU_THERMAL */
 static inline struct thermal_cooling_device *
 cpufreq_cooling_register(struct cpufreq_policy *policy)
@@ -84,6 +86,10 @@ static inline
 void cpufreq_cooling_unregister(struct thermal_cooling_device *cdev)
 {
 	return;
+}
+
+static inline void cpufreq_cooling_refresh_freqs(struct cpufreq_policy *policy)
+{
 }
 #endif	/* CONFIG_CPU_THERMAL */
 
