@@ -277,6 +277,23 @@ u64 cpr3_interpolate(u64 x1, u64 y1, u64 x2, u64 y2, u64 x)
 	return y2 - temp;
 }
 
+/*
+ * cpr3_prop_name() - name of the device tree property to read
+ *
+ * While the undervolt set of corners is being calculated,
+ * "<prop_name>-undervolt" replaces "<prop_name>" if it exists.
+ */
+static const char *cpr3_prop_name(struct cpr3_regulator *vreg,
+		const char *prop_name, char *buf, size_t size)
+{
+	if (!vreg->parse_undervolt)
+		return prop_name;
+
+	snprintf(buf, size, "%s-undervolt", prop_name);
+
+	return of_find_property(vreg->of_node, buf, NULL) ? buf : prop_name;
+}
+
 /**
  * cpr3_parse_array_property() - fill an array from a portion of the values
  *		specified for a device tree property
@@ -306,6 +323,9 @@ int cpr3_parse_array_property(struct cpr3_regulator *vreg,
 	struct device_node *node = vreg->of_node;
 	int len = 0;
 	int i, offset, rc;
+	char name[64];
+
+	prop_name = cpr3_prop_name(vreg, prop_name, name, sizeof(name));
 
 	if (!of_find_property(node, prop_name, &len)) {
 		cpr3_err(vreg, "property %s is missing\n", prop_name);
@@ -381,6 +401,9 @@ int cpr3_parse_corner_array_property(struct cpr3_regulator *vreg,
 	struct device_node *node = vreg->of_node;
 	int len = 0;
 	int i, offset, rc;
+	char name[64];
+
+	prop_name = cpr3_prop_name(vreg, prop_name, name, sizeof(name));
 
 	if (!of_find_property(node, prop_name, &len)) {
 		cpr3_err(vreg, "property %s is missing\n", prop_name);

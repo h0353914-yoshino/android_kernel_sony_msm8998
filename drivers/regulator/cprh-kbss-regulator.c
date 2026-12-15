@@ -1851,6 +1851,132 @@ static int cprh_kbss_init_thread(struct cpr3_thread *thread)
 }
 
 /**
+ * cprh_kbss_init_undervolt() - calculate the undervolt set of corners
+ * @vreg:		Pointer to the CPR3 regulator, already holding the stock set
+ *
+ * The stock calculation is repeated on a copy of the regulator which reads the
+ * "-undervolt" variants of the device tree properties.  The APM and MEM ACC
+ * thresholds stay as they are because the OSM is programmed with the stock
+ * corners.  Missing properties or errors leave the regulator without an
+ * undervolt set.
+ */
+static void cprh_kbss_init_undervolt(struct cpr3_regulator *vreg)
+{
+	struct cpr3_controller *ctrl = vreg->thread->ctrl;
+	struct cpr3_regulator *uv;
+	struct cpr3_corner *corner, *u;
+	u32 uv_threshold = 0, uv_crossover = 0;
+	int stock_threshold = ctrl->mem_acc_threshold_volt;
+	int i, j, rc, apm_stock, apm_uv;
+
+	if (!of_find_property(vreg->of_node,
+			"qcom,cpr-voltage-ceiling-undervolt", NULL))
+		return;
+
+	if (ctrl->mem_acc_threshold_volt
+	    && !of_property_read_u32(ctrl->dev->of_node,
+			"qcom,mem-acc-threshold-voltage-undervolt", &uv_threshold)
+	    && of_property_read_u32(ctrl->dev->of_node,
+			"qcom,mem-acc-crossover-voltage-undervolt",
+			&uv_crossover)) {
+		cpr3_err(vreg, "qcom,mem-acc-crossover-voltage-undervolt is missing\n");
+		return;
+	}
+
+	uv = kmemdup(vreg, sizeof(*vreg), GFP_KERNEL);
+	if (!uv)
+		return;
+	uv->parse_undervolt = true;
+	uv->corner = NULL;
+	if (uv_threshold)
+		ctrl->mem_acc_threshold_volt = CPR3_ROUND(uv_threshold,
+							ctrl->step_volt);
+
+	rc = cprh_kbss_parse_corner_data(uv);
+	if (!rc)
+		rc = cprh_kbss_calculate_open_loop_voltages(uv);
+	if (!rc)
+		rc = cpr3_limit_open_loop_voltages(uv);
+	if (!rc) {
+		cprh_adjust_voltages_for_apm(uv);
+		cprh_adjust_voltages_for_mem_acc(uv);
+		cpr3_open_loop_voltage_as_ceiling(uv);
+		rc = cpr3_limit_floor_voltages(uv);
+	}
+	if (!rc)
+		rc = cprh_kbss_calculate_target_quotients(uv);
+	if (!rc)
+		rc = cprh_msm8998_partial_binning_override(uv);
+	ctrl->mem_acc_threshold_volt = stock_threshold;
+
+	if (rc || uv->corner_count != vreg->corner_count) {
+		cpr3_err(vreg, "unable to calculate undervolt corners, rc=%d\n",
+			rc);
+		goto free;
+	}
+
+	/*
+	 * The OSM switches the APM at the first corner whose ceiling reaches
+	 * the APM threshold.  That corner is programmed at boot only, so it
+	 * has to be the same in both sets.
+	 */
+	apm_stock = apm_uv = vreg->corner_count;
+	for (i = vreg->corner_count - 1; ctrl->apm_threshold_volt && i >= 0;
+	     i--) {
+		if (vreg->corner[i].ceiling_volt >= ctrl->apm_threshold_volt)
+			apm_stock = i;
+		if (uv->corner[i].ceiling_volt >= ctrl->apm_threshold_volt)
+			apm_uv = i;
+	}
+	if (apm_stock != apm_uv) {
+		cpr3_err(vreg, "APM threshold corner differs (stock %d, undervolt %d), keeping stock voltages\n",
+			apm_stock, apm_uv);
+		goto free;
+	}
+
+	/* The OSM moves the MEM ACC threshold when the set is switched. */
+	if (uv_threshold) {
+		ctrl->uv_mem_acc_corner = vreg->corner_count;
+		for (i = vreg->corner_count - 1; i >= 0; i--)
+			if (uv->corner[i].ceiling_volt
+			    >= CPR3_ROUND(uv_threshold, ctrl->step_volt))
+				ctrl->uv_mem_acc_corner = i;
+		ctrl->uv_mem_acc_crossover_volt = CPR3_ROUND(uv_crossover,
+							ctrl->step_volt);
+		ctrl->uv_mem_acc = true;
+		cpr3_info(vreg, "undervolt MEM ACC threshold corner=%d crossover=%d uV\n",
+			ctrl->uv_mem_acc_corner,
+			ctrl->uv_mem_acc_crossover_volt);
+	}
+
+	for (i = 0; i < vreg->corner_count; i++) {
+		corner = &vreg->corner[i];
+		u = &uv->corner[i];
+
+		/* The undervolt set never exceeds the stock set. */
+		corner->uv_open_loop_volt = min(u->open_loop_volt,
+						corner->open_loop_volt);
+		corner->uv_floor_volt = min(u->floor_volt, corner->floor_volt);
+		corner->cur_volt = corner->open_loop_volt;
+		for (j = 0; j < CPR3_RO_COUNT; j++) {
+			if (corner->target_quot[j]) {
+				corner->uv_target_quot = min(u->target_quot[j],
+						corner->target_quot[j]);
+				break;
+			}
+		}
+
+		cpr3_info(vreg, "corner[%d]: stock open-loop=%d floor=%d, undervolt open-loop=%d floor=%d uV\n",
+			i, corner->open_loop_volt, corner->floor_volt,
+			corner->uv_open_loop_volt, corner->uv_floor_volt);
+	}
+
+free:
+	ctrl->mem_acc_threshold_volt = stock_threshold;
+	kfree(uv);
+}
+
+/**
  * cprh_kbss_init_regulator() - perform all steps necessary to initialize the
  *		configuration data for a CPR3 regulator
  * @vreg:		Pointer to the CPR3 regulator
@@ -1937,6 +2063,8 @@ static int cprh_kbss_init_regulator(struct cpr3_regulator *vreg)
 			 rc);
 		return rc;
 	}
+
+	cprh_kbss_init_undervolt(vreg);
 
 	rc = cprh_kbss_apm_crossover_as_corner(vreg);
 	if (rc) {

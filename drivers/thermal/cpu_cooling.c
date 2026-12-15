@@ -825,6 +825,28 @@ EXPORT_SYMBOL(cpufreq_platform_cooling_register);
  *
  * This interface function unregisters the "thermal-cpufreq-%x" cooling device.
  */
+/**
+ * cpufreq_cooling_refresh_freqs() - recompute the limits of the cooling
+ *		devices of a policy after an entry of its frequency table changed
+ * @policy: cpufreq policy whose frequency table was changed
+ */
+void cpufreq_cooling_refresh_freqs(struct cpufreq_policy *policy)
+{
+	struct cpufreq_cooling_device *cpufreq_cdev;
+
+	mutex_lock(&cooling_list_lock);
+	list_for_each_entry(cpufreq_cdev, &cpufreq_cdev_list, node) {
+		if (cpufreq_cdev->policy != policy)
+			continue;
+		cpufreq_cdev->clipped_freq = get_state_freq(cpufreq_cdev,
+					cpufreq_cdev->cpufreq_state);
+		cpufreq_cdev->floor_freq = get_state_freq(cpufreq_cdev,
+					cpufreq_cdev->cpufreq_floor_state);
+	}
+	mutex_unlock(&cooling_list_lock);
+}
+EXPORT_SYMBOL_GPL(cpufreq_cooling_refresh_freqs);
+
 void cpufreq_cooling_unregister(struct thermal_cooling_device *cdev)
 {
 	struct cpufreq_cooling_device *cpufreq_cdev;

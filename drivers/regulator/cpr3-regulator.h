@@ -160,6 +160,12 @@ struct cpr3_corner {
 	int			unaged_floor_volt;
 	int			unaged_ceiling_volt;
 	int			unaged_open_loop_volt;
+	/* Undervolt set; uv_open_loop_volt is 0 if the corner has none */
+	int			uv_open_loop_volt;
+	int			uv_floor_volt;
+	u32			uv_target_quot;
+	/* Voltage requested by the user, before the aging adjustment */
+	int			cur_volt;
 	int			system_volt;
 	int			mem_acc_volt;
 	u32			proc_freq;
@@ -347,6 +353,8 @@ struct cpr3_regulator {
 	void			*platform_fuses;
 	int			speed_bin_fuse;
 	int			speed_bins_supported;
+	/* Read "<name>-undervolt" properties where they exist */
+	bool			parse_undervolt;
 	int			cpr_rev_fuse;
 	int			fuse_combo;
 	int			fuse_combos_supported;
@@ -814,6 +822,11 @@ struct cpr3_controller {
 	bool			cpr_enabled;
 	bool			last_corner_was_closed_loop;
 	bool			cpr_suspended;
+	bool			undervolt_enabled;
+	/* MEM ACC threshold of the undervolt set */
+	bool			uv_mem_acc;
+	int			uv_mem_acc_corner;
+	int			uv_mem_acc_crossover_volt;
 	struct dentry		*debugfs;
 
 	int			aging_ref_volt;
@@ -872,6 +885,7 @@ int cpr3_regulator_unregister(struct cpr3_controller *ctrl);
 int cpr3_regulator_suspend(struct cpr3_controller *ctrl);
 int cpr3_regulator_resume(struct cpr3_controller *ctrl);
 int cpr3_regulator_reapply_corners(struct cpr3_controller *ctrl);
+int clk_osm_set_mem_acc_threshold(struct device *vdd_dev, int corner);
 
 int cpr3_allocate_threads(struct cpr3_controller *ctrl, u32 min_thread_id,
 			u32 max_thread_id);
