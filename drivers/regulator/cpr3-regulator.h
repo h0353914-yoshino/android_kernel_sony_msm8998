@@ -871,6 +871,7 @@ int cpr3_regulator_register(struct platform_device *pdev,
 int cpr3_regulator_unregister(struct cpr3_controller *ctrl);
 int cpr3_regulator_suspend(struct cpr3_controller *ctrl);
 int cpr3_regulator_resume(struct cpr3_controller *ctrl);
+int cpr3_regulator_reapply_corners(struct cpr3_controller *ctrl);
 
 int cpr3_allocate_threads(struct cpr3_controller *ctrl, u32 min_thread_id,
 			u32 max_thread_id);
@@ -934,6 +935,12 @@ static inline int cpr3_regulator_suspend(struct cpr3_controller *ctrl)
 }
 
 static inline int cpr3_regulator_resume(struct cpr3_controller *ctrl)
+{
+	return -ENXIO;
+}
+
+static inline int cpr3_regulator_reapply_corners(
+			struct cpr3_controller *ctrl)
 {
 	return -ENXIO;
 }
