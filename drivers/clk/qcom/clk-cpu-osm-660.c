@@ -16,6 +16,8 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/cpu.h>
+#include <linux/cpu_cooling.h>
+#include <linux/cpufreq.h>
 #include <linux/platform_device.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
@@ -356,6 +358,18 @@ struct clk_osm {
 	u32 mem_acc_crossover_vc;
 	u32 mem_acc_threshold_pre_vc;
 	u32 mem_acc_threshold_vc;
+	/* MEM ACC sequencer thresholds programmed at boot */
+	u32 mem_acc_level0_vc;
+	u32 mem_acc_boot_vc[4];
+	u32 mem_acc_boot_l_val;
+	bool mem_acc_boot_saved;
+	/* Overclock: replacement for the last LUT row */
+	bool oc_supported;
+	bool oc_enabled;
+	struct osm_entry oc_stock;
+	struct osm_entry oc_entry;
+	unsigned int oc_clamp_khz;
+	unsigned int user_cap_khz;
 	u32 cycle_counter_reads;
 	u32 cycle_counter_delay;
 	u32 cycle_counter_factor;
@@ -2080,6 +2094,11 @@ static void clk_osm_program_mem_acc_regs(struct clk_osm *c)
 			}
 		}
 
+		c->mem_acc_level0_vc = mem_acc_level_map[0];
+		memcpy(c->mem_acc_boot_vc, threshold_vc,
+		       sizeof(c->mem_acc_boot_vc));
+		c->mem_acc_boot_saved = true;
+
 		scm_io_write(c->pbases[OSM_BASE] + SEQ_REG(55),
 						threshold_vc[0]);
 		scm_io_write(c->pbases[OSM_BASE] + SEQ_REG(56),
@@ -2096,9 +2115,89 @@ static void clk_osm_program_mem_acc_regs(struct clk_osm *c)
 	 * corner with MEM ACC level 3.
 	 */
 	for (i = 0; i < c->num_entries; i++)
-		if (threshold_vc[3] == table[i].virtual_corner)
+		if (threshold_vc[3] == table[i].virtual_corner) {
+			c->mem_acc_boot_l_val = L_VAL(table[i].freq_data);
 			scm_io_write(c->pbases[OSM_BASE] + SEQ_REG(32),
 					L_VAL(table[i].freq_data));
+		}
+}
+
+static DEFINE_MUTEX(clk_osm_mem_acc_lock);
+
+/**
+ * clk_osm_set_mem_acc_threshold() - move the highest MEM ACC threshold of the
+ *		cluster supplied by a CPRh controller
+ * @vdd_dev:	Device of the CPRh controller which supplies the cluster
+ * @corner:	First virtual corner which needs the highest MEM ACC level, or
+ *		a negative value to restore the thresholds programmed at boot
+ *
+ * This is used by the CPU undervolt switch of the CPRh driver.  The thresholds
+ * are computed in the same way as in clk_osm_program_mem_acc_regs().
+ *
+ * Return: 0 on success, errno on failure
+ */
+int clk_osm_set_mem_acc_threshold(struct device *vdd_dev, int corner)
+{
+	struct clk_osm *c;
+	u32 vc[4], thr, pre, l_val = 0;
+	int i, rc;
+
+	if (pwrcl_clk.vdd_dev && &pwrcl_clk.vdd_dev->dev == vdd_dev)
+		c = &pwrcl_clk;
+	else if (perfcl_clk.vdd_dev && &perfcl_clk.vdd_dev->dev == vdd_dev)
+		c = &perfcl_clk;
+	else
+		return -ENODEV;
+
+	if (c->secure_init || !c->mem_acc_boot_saved)
+		return -EOPNOTSUPP;
+
+	if (corner < 0) {
+		memcpy(vc, c->mem_acc_boot_vc, sizeof(vc));
+	} else {
+		thr = MAX_VIRTUAL_CORNER;
+		for (i = 0; i < c->num_entries; i++) {
+			if (c->osm_table[i].virtual_corner >= corner) {
+				thr = c->osm_table[i].virtual_corner;
+				break;
+			}
+		}
+		pre = thr ? thr - 1 : OSM_SEQ_MINUS_ONE;
+
+		vc[0] = c->mem_acc_level0_vc;
+		vc[1] = c->mem_acc_level0_vc + 1;
+		vc[2] = pre;
+		vc[3] = thr;
+		if (pre == OSM_SEQ_MINUS_ONE) {
+			vc[1] = vc[0] = pre;
+		} else {
+			if (vc[1] >= vc[2])
+				vc[1] = vc[2] - 1;
+			if (vc[0] >= vc[1])
+				vc[0] = vc[1] - 1;
+		}
+	}
+
+	for (i = 0; i < c->num_entries; i++)
+		if (vc[3] == c->osm_table[i].virtual_corner)
+			l_val = L_VAL(c->osm_table[i].freq_data);
+
+	mutex_lock(&clk_osm_mem_acc_lock);
+	rc = scm_io_write(c->pbases[OSM_BASE] + SEQ_REG(55), vc[0]);
+	if (!rc)
+		rc = scm_io_write(c->pbases[OSM_BASE] + SEQ_REG(56), vc[1]);
+	if (!rc)
+		rc = scm_io_write(c->pbases[OSM_BASE] + SEQ_REG(57), vc[2]);
+	if (!rc)
+		rc = scm_io_write(c->pbases[OSM_BASE] + SEQ_REG(58), vc[3]);
+	if (!rc && l_val)
+		rc = scm_io_write(c->pbases[OSM_BASE] + SEQ_REG(32), l_val);
+	mutex_unlock(&clk_osm_mem_acc_lock);
+
+	pr_info("OSM cluster %u: MEM ACC thresholds %u %u %u %u, rc=%d\n",
+		c->cluster_num, vc[0], vc[1], vc[2], vc[3], rc);
+
+	return rc;
 }
 
 void clk_osm_setup_sequencer(struct clk_osm *c)
@@ -3171,6 +3270,254 @@ static const struct clk_cpu_osm_data msm8998_osm_data = {
 static unsigned long init_rate = 300000000;
 static unsigned long osm_clk_init_rate = 200000000;
 
+/*
+ * CPU overclock switch
+ *
+ * "<LUT property>-overclock = <frequency freq_data override_data>" replaces
+ * the last row of the LUT, whose virtual corner (and therefore voltage) stays
+ * the same.  The switch first limits the cluster below that virtual corner so
+ * that the OSM cannot select the row while it is rewritten, including through
+ * core count based DCVS, and then updates the LUT, the clock rates and the
+ * cpufreq table.
+ */
+static DEFINE_MUTEX(clk_osm_oc_lock);
+
+static void clk_osm_get_overclock(struct platform_device *pdev,
+				  struct clk_osm *c, const char *lut_prop)
+{
+	struct osm_entry *last = &c->osm_table[c->num_entries - 1];
+	char name[64];
+	u32 val[3];
+
+	snprintf(name, sizeof(name), "%s-overclock", lut_prop);
+	if (of_property_read_u32_array(pdev->dev.of_node, name, val, 3))
+		return;
+
+	if (val[0] <= last->frequency || L_VAL(val[1]) <= L_VAL(last->freq_data)) {
+		dev_err(&pdev->dev, "%s must be faster than the last LUT row\n",
+			name);
+		return;
+	}
+
+	c->oc_stock = *last;
+	c->oc_entry = *last;
+	c->oc_entry.frequency = val[0];
+	c->oc_entry.freq_data = val[1];
+	c->oc_entry.override_data = val[2];
+	c->oc_supported = true;
+	dev_info(&pdev->dev, "cluster %u overclock: %lu -> %lu Hz\n",
+		 c->cluster_num, c->oc_stock.frequency, c->oc_entry.frequency);
+}
+
+static struct clk_osm *clk_osm_of_cpu(int cpu)
+{
+	if (logical_cpu_to_clk(cpu) == pwrcl_clk.hw.clk)
+		return &pwrcl_clk;
+	if (logical_cpu_to_clk(cpu) == perfcl_clk.hw.clk)
+		return &perfcl_clk;
+	return NULL;
+}
+
+static int clk_osm_oc_policy_notify(struct notifier_block *nb,
+				    unsigned long val, void *data)
+{
+	struct cpufreq_policy *policy = data;
+	struct clk_osm *c;
+
+	if (val != CPUFREQ_ADJUST)
+		return NOTIFY_OK;
+
+	c = clk_osm_of_cpu(policy->cpu);
+	if (c && READ_ONCE(c->oc_clamp_khz))
+		cpufreq_verify_within_limits(policy, 0, c->oc_clamp_khz);
+	if (c && READ_ONCE(c->user_cap_khz))
+		cpufreq_verify_within_limits(policy, 0, c->user_cap_khz);
+
+	return NOTIFY_OK;
+}
+
+static struct notifier_block clk_osm_oc_policy_nb = {
+	.notifier_call = clk_osm_oc_policy_notify,
+};
+
+/*
+ * Highest rate below the virtual corner of the last row.  Only quad core rows
+ * are offered to cpufreq, so single core rows are skipped.
+ */
+static unsigned int clk_osm_oc_clamp_khz(struct clk_osm *c)
+{
+	int vc = c->osm_table[c->num_entries - 1].virtual_corner;
+	unsigned long best = 0;
+	int i;
+
+	for (i = 0; i < c->num_entries; i++)
+		if (c->osm_table[i].virtual_corner < vc
+		    && CORE_COUNT_VAL(c->osm_table[i].freq_data)
+				== MAX_CORE_COUNT
+		    && c->osm_table[i].frequency > best)
+			best = c->osm_table[i].frequency;
+
+	return best / 1000;
+}
+
+static int clk_osm_set_overclock(struct clk_osm *c, bool enable)
+{
+	struct clk_init_data *init = &osm_clks_init[c->cluster_num];
+	struct cpufreq_frequency_table *pos;
+	struct cpufreq_policy *policy;
+	const struct osm_entry *to;
+	unsigned int old_khz, new_khz, max_khz = 0, idx;
+	unsigned long flags;
+	int cpu, i, rc = 0, last = c->num_entries - 1;
+	bool found = false;
+
+	if (!c->oc_supported || c->oc_enabled == enable)
+		return 0;
+
+	for_each_possible_cpu(cpu)
+		if (clk_osm_of_cpu(cpu) == c)
+			break;
+	policy = cpu < nr_cpu_ids ? cpufreq_cpu_get(cpu) : NULL;
+	if (!policy)
+		return -ENODEV;
+
+	to = enable ? &c->oc_entry : &c->oc_stock;
+	old_khz = c->osm_table[last].frequency / 1000;
+	new_khz = to->frequency / 1000;
+
+	cpufreq_for_each_valid_entry(pos, policy->freq_table)
+		if (pos->frequency == old_khz)
+			found = true;
+	if (!found) {
+		pr_err("OSM cluster %u: %u kHz is not in the cpufreq table\n",
+		       c->cluster_num, old_khz);
+		rc = -EINVAL;
+		goto put;
+	}
+
+	/* Move the cluster below the virtual corner of the last row. */
+	WRITE_ONCE(c->oc_clamp_khz, clk_osm_oc_clamp_khz(c));
+	cpufreq_update_policy(cpu);
+	for (i = 0; i < 100; i++) {
+		idx = clk_osm_read_reg(c, DCVS_PERF_STATE_DESIRED_REG);
+		if (idx < c->num_entries && c->osm_table[idx].virtual_corner
+				< c->osm_table[last].virtual_corner)
+			break;
+		usleep_range(1000, 2000);
+	}
+	if (i == 100) {
+		pr_err("OSM cluster %u: unable to leave the last virtual corner\n",
+		       c->cluster_num);
+		rc = -EBUSY;
+		goto unclamp;
+	}
+	/* Let the OSM finish the transition. */
+	usleep_range(1000, 2000);
+
+	/* The rows after the last one hold copies of it. */
+	spin_lock_irqsave(&c->lock, flags);
+	for (i = last; i < OSM_TABLE_SIZE; i++) {
+		c->osm_table[i].frequency = to->frequency;
+		c->osm_table[i].freq_data = to->freq_data;
+		c->osm_table[i].override_data = to->override_data;
+		clk_osm_write_reg(c, to->freq_data,
+				  FREQ_REG + i * OSM_REG_SIZE);
+		clk_osm_write_reg(c, to->override_data,
+				  OVERRIDE_REG + i * OSM_REG_SIZE);
+	}
+	clk_osm_mb(c, OSM_BASE);
+	init->rate_max[init->num_rate_max - 1] = to->frequency;
+	spin_unlock_irqrestore(&c->lock, flags);
+
+	down_write(&policy->rwsem);
+	cpufreq_for_each_valid_entry(pos, policy->freq_table) {
+		if (pos->frequency == old_khz)
+			pos->frequency = new_khz;
+		max_khz = max(max_khz, pos->frequency);
+	}
+	policy->cpuinfo.max_freq = max_khz;
+	if (enable && policy->user_policy.max == old_khz)
+		policy->user_policy.max = max_khz;
+	if (policy->user_policy.max > max_khz)
+		policy->user_policy.max = max_khz;
+	up_write(&policy->rwsem);
+
+	cpufreq_cooling_refresh_freqs(policy);
+	c->oc_enabled = enable;
+	pr_info("OSM cluster %u: overclock %s, max %u kHz\n", c->cluster_num,
+		enable ? "enabled" : "disabled", max_khz);
+
+unclamp:
+	WRITE_ONCE(c->oc_clamp_khz, 0);
+	cpufreq_update_policy(cpu);
+put:
+	cpufreq_cpu_put(policy);
+	return rc;
+}
+
+static ssize_t cpu_overclock_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 pwrcl_clk.oc_enabled || perfcl_clk.oc_enabled);
+}
+
+static ssize_t cpu_overclock_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	bool enable;
+	int rc;
+
+	rc = kstrtobool(buf, &enable);
+	if (rc)
+		return rc;
+
+	mutex_lock(&clk_osm_oc_lock);
+	rc = clk_osm_set_overclock(&pwrcl_clk, enable);
+	if (!rc)
+		rc = clk_osm_set_overclock(&perfcl_clk, enable);
+	if (rc)
+		clk_osm_set_overclock(&pwrcl_clk, false);
+	mutex_unlock(&clk_osm_oc_lock);
+
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(cpu_overclock);
+
+/*
+ * User frequency cap in kHz of the two clusters, "pwrcl perfcl", 0 for none.
+ * It is applied on top of scaling_max_freq, which the power HAL rewrites.
+ */
+static ssize_t cpu_freq_cap_show(struct device *dev,
+			struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u %u\n", pwrcl_clk.user_cap_khz,
+			perfcl_clk.user_cap_khz);
+}
+
+static ssize_t cpu_freq_cap_store(struct device *dev,
+			struct device_attribute *attr,
+			const char *buf, size_t count)
+{
+	unsigned int pwrcl, perfcl;
+	int cpu;
+
+	if (sscanf(buf, "%u %u", &pwrcl, &perfcl) != 2)
+		return -EINVAL;
+
+	WRITE_ONCE(pwrcl_clk.user_cap_khz, pwrcl);
+	WRITE_ONCE(perfcl_clk.user_cap_khz, perfcl);
+
+	get_online_cpus();
+	for_each_online_cpu(cpu)
+		cpufreq_update_policy(cpu);
+	put_online_cpus();
+
+	return count;
+}
+static DEVICE_ATTR_RW(cpu_freq_cap);
+
 static int clk_cpu_osm_driver_probe(struct platform_device *pdev)
 {
 	const struct clk_cpu_osm_data *data;
@@ -3278,6 +3625,9 @@ static int clk_cpu_osm_driver_probe(struct platform_device *pdev)
 			rc);
 		return rc;
 	}
+
+	clk_osm_get_overclock(pdev, &pwrcl_clk, pwrclspeedbinstr);
+	clk_osm_get_overclock(pdev, &perfcl_clk, perfclspeedbinstr);
 
 	rc = clk_osm_resolve_open_loop_voltages(&pwrcl_clk);
 	if (rc) {
@@ -3469,6 +3819,15 @@ static int clk_cpu_osm_driver_probe(struct platform_device *pdev)
 	of_platform_populate(pdev->dev.of_node, NULL, NULL, &pdev->dev);
 
 	register_cpu_cycle_counter_cb(&cb);
+
+	if (cpufreq_register_notifier(&clk_osm_oc_policy_nb,
+				      CPUFREQ_POLICY_NOTIFIER)
+	    || device_create_file(&pdev->dev, &dev_attr_cpu_freq_cap))
+		pr_err("unable to set up the CPU frequency cap\n");
+
+	if ((pwrcl_clk.oc_supported || perfcl_clk.oc_supported)
+	    && device_create_file(&pdev->dev, &dev_attr_cpu_overclock))
+		pr_err("unable to set up the CPU overclock switch\n");
 
 	pr_info("OSM driver initialize\n");
 	put_online_cpus();

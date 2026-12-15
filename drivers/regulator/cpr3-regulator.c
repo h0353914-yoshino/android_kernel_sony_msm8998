@@ -6268,6 +6268,320 @@ static int cpr3_panic_callback(struct notifier_block *nfb,
 	return NOTIFY_OK;
 }
 
+
+/*
+ * CPU undervolt switch
+ *
+ * The "cpu_undervolt" attribute of a CPRh controller rewrites the corner
+ * registers with the undervolt set (1) or the stock set (0).  A corner takes
+ * its new values the next time the OSM selects it.  The kernel boots with the
+ * stock set, because the OSM is programmed with it; userspace switches to the
+ * undervolt set afterwards.
+ */
+static u32 cprh_base_quot(struct cpr3_regulator *vreg, int ro)
+{
+	u32 min_quot = INT_MAX;
+	int i;
+
+	for (i = 0; i < vreg->corner_count; i++)
+		if (vreg->corner[i].target_quot[ro])
+			min_quot = min(min_quot, vreg->corner[i].target_quot[ro]);
+
+	return min_quot == INT_MAX ? 0 : min_quot;
+}
+
+/* How far below the undervolt set a user curve may go. */
+#define CPRH_CURVE_EXTRA_UNDERVOLT	40000
+
+/* The voltage curve covers the corners which have a frequency of their own. */
+static bool cprh_curve_corner(struct cpr3_corner *corner)
+{
+	return corner->proc_freq && corner->uv_open_loop_volt;
+}
+
+static int cprh_curve_min(struct cpr3_controller *ctrl,
+				struct cpr3_corner *corner)
+{
+	return max(corner->uv_open_loop_volt - CPRH_CURVE_EXTRA_UNDERVOLT,
+			ctrl->base_volt);
+}
+
+static void cprh_write_corner(struct cpr3_controller *ctrl, int i,
+				int open_loop, int floor, int quot_delta)
+{
+	u32 reg = cpr3_read(ctrl, CPRH_REG_CORNER(i));
+
+	reg &= ~(CPRH_CORNER_INIT_VOLTAGE_MASK
+		 | CPRH_CORNER_FLOOR_VOLTAGE_MASK);
+	reg |= (DIV_ROUND_UP(open_loop - ctrl->base_volt, ctrl->step_volt)
+		<< CPRH_CORNER_INIT_VOLTAGE_SHIFT)
+		& CPRH_CORNER_INIT_VOLTAGE_MASK;
+	reg |= (DIV_ROUND_UP(floor - ctrl->base_volt, ctrl->step_volt)
+		<< CPRH_CORNER_FLOOR_VOLTAGE_SHIFT)
+		& CPRH_CORNER_FLOOR_VOLTAGE_MASK;
+	if (quot_delta >= 0) {
+		reg &= ~CPRH_CORNER_QUOT_DELTA_MASK;
+		reg |= (quot_delta << CPRH_CORNER_QUOT_DELTA_SHIFT)
+			& CPRH_CORNER_QUOT_DELTA_MASK;
+	}
+	cpr3_write(ctrl, CPRH_REG_CORNER(i), reg);
+}
+
+/* Program the voltages held in corner->cur_volt. */
+static void cprh_apply_curve(struct cpr3_controller *ctrl)
+{
+	struct cpr3_regulator *vreg = &ctrl->thread[0].vreg[0];
+	struct cpr3_corner *corner;
+	int i, ro, open_loop, floor, aging, range;
+	u32 base;
+	s64 quot;
+
+	for (i = 0; i < vreg->corner_count; i++) {
+		corner = &vreg->corner[i];
+
+		/* The MEM ACC crossover corner is the last one. */
+		if (!corner->proc_freq && ctrl->uv_mem_acc
+		    && ctrl->mem_acc_crossover_volt
+		    && i == vreg->corner_count - 1) {
+			open_loop = ctrl->undervolt_enabled
+				? ctrl->uv_mem_acc_crossover_volt
+				: corner->open_loop_volt;
+			cprh_write_corner(ctrl, i, open_loop, open_loop, -1);
+			continue;
+		}
+
+		if (!cprh_curve_corner(corner))
+			continue;
+
+		/* Keep the aging adjustment made at boot. */
+		aging = corner->unaged_open_loop_volt ?
+			corner->open_loop_volt - corner->unaged_open_loop_volt
+			: 0;
+		open_loop = corner->cur_volt;
+		floor = corner->floor_volt;
+		if (corner->cur_volt < corner->open_loop_volt) {
+			open_loop += min(aging, 0);
+			floor = corner->cur_volt >= corner->uv_open_loop_volt
+				? corner->uv_floor_volt
+				: corner->uv_floor_volt - (corner->uv_open_loop_volt
+						- corner->cur_volt);
+			floor = max(min(floor, open_loop), ctrl->base_volt);
+		}
+
+		ro = (cpr3_read(ctrl, CPRH_REG_CORNER(i))
+			& CPRH_CORNER_RO_SEL_MASK) >> CPRH_CORNER_RO_SEL_SHIFT;
+		base = cprh_base_quot(vreg, ro);
+
+		/*
+		 * Scale the target quotient between the stock and the undervolt
+		 * set.  Below the undervolt voltage the initial voltage, which
+		 * closed-loop operation does not exceed, is what limits it.
+		 */
+		quot = corner->target_quot[ro];
+		range = corner->open_loop_volt - corner->uv_open_loop_volt;
+		if (range > 0 && corner->cur_volt < corner->open_loop_volt) {
+			s64 step = (s64)corner->target_quot[ro]
+					- corner->uv_target_quot;
+
+			step *= corner->open_loop_volt
+				- max(corner->cur_volt, corner->uv_open_loop_volt);
+			quot -= div_s64(step, range);
+		}
+		cprh_write_corner(ctrl, i, open_loop, floor,
+			quot > base ? DIV_ROUND_UP((u32)quot - base,
+					CPRH_DELTA_QUOT_STEP_FACTOR) : 0);
+	}
+	/* Complete the writes before returning. */
+	mb();
+}
+
+/*
+ * Switch to the requested voltages (volt[] is indexed like the corners).  The
+ * undervolt MEM ACC threshold is used as soon as a corner above the stock
+ * threshold goes below it, and the voltages are then kept on their own side of
+ * the lower threshold.  Must be called with ctrl->lock held.
+ */
+static int cprh_set_curve(struct cpr3_controller *ctrl, const int *volt)
+{
+	struct cpr3_regulator *vreg = &ctrl->thread[0].vreg[0];
+	struct cpr3_corner *corner;
+	bool low = false;
+	int i, v, rc = 0;
+
+	for (i = 0; i < vreg->corner_count; i++) {
+		corner = &vreg->corner[i];
+		if (!cprh_curve_corner(corner))
+			continue;
+		v = clamp(volt[i], cprh_curve_min(ctrl, corner),
+				corner->open_loop_volt);
+		v = ctrl->base_volt + DIV_ROUND_UP(v - ctrl->base_volt,
+				ctrl->step_volt) * ctrl->step_volt;
+		if (ctrl->uv_mem_acc && ctrl->mem_acc_threshold_volt
+		    && corner->open_loop_volt >= ctrl->mem_acc_threshold_volt
+		    && v < ctrl->mem_acc_threshold_volt)
+			low = true;
+		corner->cur_volt = v;
+	}
+
+	if (low) {
+		for (i = 0; i < vreg->corner_count; i++) {
+			corner = &vreg->corner[i];
+			if (!cprh_curve_corner(corner))
+				continue;
+			if (i >= ctrl->uv_mem_acc_corner)
+				corner->cur_volt = max(corner->cur_volt,
+					min(ctrl->uv_mem_acc_crossover_volt,
+						corner->open_loop_volt));
+			else
+				corner->cur_volt = min(corner->cur_volt,
+					ctrl->uv_mem_acc_crossover_volt);
+		}
+	}
+
+	/* The threshold moves down before the voltages and up after them. */
+	if (low) {
+		rc = clk_osm_set_mem_acc_threshold(ctrl->dev,
+					ctrl->uv_mem_acc_corner);
+		if (rc) {
+			cpr3_err(ctrl, "unable to move the MEM ACC threshold, rc=%d\n",
+				rc);
+			clk_osm_set_mem_acc_threshold(ctrl->dev, -1);
+			return rc;
+		}
+		ctrl->undervolt_enabled = true;
+		cprh_apply_curve(ctrl);
+	} else {
+		ctrl->undervolt_enabled = false;
+		cprh_apply_curve(ctrl);
+		if (ctrl->uv_mem_acc)
+			rc = clk_osm_set_mem_acc_threshold(ctrl->dev, -1);
+		if (rc)
+			cpr3_err(ctrl, "unable to restore the MEM ACC threshold, rc=%d\n",
+				rc);
+	}
+
+	return rc;
+}
+
+/* 0: stock, 1: undervolt set, 2: user curve */
+static ssize_t cpu_undervolt_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct cpr3_controller *ctrl = dev_get_drvdata(dev);
+	struct cpr3_regulator *vreg = &ctrl->thread[0].vreg[0];
+	struct cpr3_corner *corner;
+	bool stock = true, uv = true;
+	int i;
+
+	mutex_lock(&ctrl->lock);
+	for (i = 0; i < vreg->corner_count; i++) {
+		corner = &vreg->corner[i];
+		if (!cprh_curve_corner(corner))
+			continue;
+		stock &= corner->cur_volt == corner->open_loop_volt;
+		uv &= corner->cur_volt == corner->uv_open_loop_volt;
+	}
+	mutex_unlock(&ctrl->lock);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", stock ? 0 : uv ? 1 : 2);
+}
+
+static ssize_t cpu_undervolt_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct cpr3_controller *ctrl = dev_get_drvdata(dev);
+	struct cpr3_regulator *vreg = &ctrl->thread[0].vreg[0];
+	bool enable;
+	int *volt;
+	int i, rc;
+
+	rc = kstrtobool(buf, &enable);
+	if (rc)
+		return rc;
+
+	volt = kcalloc(vreg->corner_count, sizeof(*volt), GFP_KERNEL);
+	if (!volt)
+		return -ENOMEM;
+
+	mutex_lock(&ctrl->lock);
+	for (i = 0; i < vreg->corner_count; i++)
+		volt[i] = enable ? vreg->corner[i].uv_open_loop_volt
+				: vreg->corner[i].open_loop_volt;
+	rc = cprh_set_curve(ctrl, volt);
+	mutex_unlock(&ctrl->lock);
+	kfree(volt);
+
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(cpu_undervolt);
+
+/* One line per corner: "freq_hz stock_uv undervolt_uv current_uv min_uv" */
+static ssize_t cpu_curve_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct cpr3_controller *ctrl = dev_get_drvdata(dev);
+	struct cpr3_regulator *vreg = &ctrl->thread[0].vreg[0];
+	struct cpr3_corner *corner;
+	ssize_t len = 0;
+	int i;
+
+	mutex_lock(&ctrl->lock);
+	for (i = 0; i < vreg->corner_count; i++) {
+		corner = &vreg->corner[i];
+		if (!cprh_curve_corner(corner))
+			continue;
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+			"%u %d %d %d %d\n", corner->proc_freq,
+			corner->open_loop_volt, corner->uv_open_loop_volt,
+			corner->cur_volt, cprh_curve_min(ctrl, corner));
+	}
+	mutex_unlock(&ctrl->lock);
+
+	return len;
+}
+
+/* One voltage in uV per line of the show output, separated by spaces. */
+static ssize_t cpu_curve_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct cpr3_controller *ctrl = dev_get_drvdata(dev);
+	struct cpr3_regulator *vreg = &ctrl->thread[0].vreg[0];
+	const char *pos = buf;
+	int *volt;
+	int i, used, rc = 0;
+
+	volt = kcalloc(vreg->corner_count, sizeof(*volt), GFP_KERNEL);
+	if (!volt)
+		return -ENOMEM;
+
+	for (i = 0; i < vreg->corner_count; i++) {
+		if (!cprh_curve_corner(&vreg->corner[i]))
+			continue;
+		if (sscanf(pos, "%d%n", &volt[i], &used) != 1) {
+			rc = -EINVAL;
+			goto free;
+		}
+		pos += used;
+	}
+	if (*skip_spaces(pos)) {
+		rc = -EINVAL;
+		goto free;
+	}
+
+	mutex_lock(&ctrl->lock);
+	rc = cprh_set_curve(ctrl, volt);
+	mutex_unlock(&ctrl->lock);
+free:
+	kfree(volt);
+
+	return rc ? rc : count;
+}
+static DEVICE_ATTR_RW(cpu_curve);
+
+
+
 /**
  * cpr3_regulator_register() - register the regulators for a CPR3 controller and
  *		perform CPR hardware initialization
@@ -6432,6 +6746,11 @@ int cpr3_regulator_register(struct platform_device *pdev,
 		atomic_notifier_chain_register(&panic_notifier_list,
 			&ctrl->panic_notifier);
 	}
+
+	if (ctrl->ctrl_type == CPR_CTRL_TYPE_CPRH
+	    && (device_create_file(dev, &dev_attr_cpu_undervolt)
+		|| device_create_file(dev, &dev_attr_cpu_curve)))
+		cpr3_err(ctrl, "unable to create the undervolt attributes\n");
 
 	return 0;
 
