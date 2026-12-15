@@ -4191,6 +4191,24 @@ static int cpr3_regulator_update_ctrl_state(struct cpr3_controller *ctrl)
 }
 
 /**
+ * cpr3_regulator_reapply_corners() - reprogram the CPR controller after the
+ *		voltage limits of the corners of one of its regulators changed
+ * @ctrl:		Pointer to the CPR3 controller
+ *
+ * Note, CPR3 controller lock must be held by the caller.  The new limits are
+ * picked up at resume if the controller is suspended.
+ *
+ * Return: 0 on success, errno on failure
+ */
+int cpr3_regulator_reapply_corners(struct cpr3_controller *ctrl)
+{
+	if (ctrl->cpr_suspended)
+		return 0;
+
+	return cpr3_regulator_update_ctrl_state(ctrl);
+}
+
+/**
  * cpr3_regulator_set_voltage() - set the voltage corner for the CPR3 regulator
  *			associated with the regulator device
  * @rdev:		Regulator device pointer for the cpr3-regulator
