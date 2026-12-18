@@ -845,7 +845,7 @@ int kgsl_busmon_target(struct device *dev, unsigned long *freq, u32 flags)
 
 int kgsl_busmon_get_cur_freq(struct device *dev, unsigned long *freq)
 {
-	return 0;
+	return kgsl_devfreq_get_cur_freq(dev, freq);
 }
 
 /*
