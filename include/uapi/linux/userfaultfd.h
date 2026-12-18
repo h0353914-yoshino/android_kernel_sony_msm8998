@@ -231,6 +231,11 @@ struct uffdio_copy {
 	 * range according to the uffdio_register.ioctls.
 	 */
 #define UFFDIO_COPY_MODE_DONTWAKE		((__u64)1<<0)
+	/*
+	 * Android 專有：以 mmap_read_trylock() 取得 mmap_lock，取不到時
+	 * 不等待，直接回傳 -EAGAIN（copy 欄位為 -EAGAIN）。
+	 */
+#define UFFDIO_COPY_MODE_MMAP_TRYLOCK		((__u64)1<<63)
 	__u64 mode;
 
 	/*
@@ -243,6 +248,8 @@ struct uffdio_copy {
 struct uffdio_zeropage {
 	struct uffdio_range range;
 #define UFFDIO_ZEROPAGE_MODE_DONTWAKE		((__u64)1<<0)
+	/* Android 專有：同 UFFDIO_COPY_MODE_MMAP_TRYLOCK */
+#define UFFDIO_ZEROPAGE_MODE_MMAP_TRYLOCK	((__u64)1<<63)
 	__u64 mode;
 
 	/*
