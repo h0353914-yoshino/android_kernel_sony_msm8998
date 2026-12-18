@@ -137,13 +137,20 @@ static int mcopy_atomic_pte(struct mm_struct *dst_mm,
 	if (mem_cgroup_try_charge(page, dst_mm, GFP_KERNEL, &memcg, false))
 		goto out_release;
 
+	/*
+	 * 必須在 mfill_atomic_install_pte() 把頁面掛上 LRU 之前就 commit：
+	 * 否則頁面以 memcg=NULL（落到 root lruvec）上 LRU，之後 page->memcg_data
+	 * 被改寫成 App 的 memcg 卻沒搬 LRU 與計數，造成 lru_size 下溢。
+	 */
+	mem_cgroup_commit_charge(page, memcg, false, false);
+
 	ret = mfill_atomic_install_pte(dst_mm, dst_pmd, dst_vma, dst_addr,
 				       page, true);
 	if (ret) {
-		mem_cgroup_cancel_charge(page, memcg, false);
+		/* 頁面尚未上 LRU，直接退還已 commit 的 charge */
+		mem_cgroup_uncharge(page);
 		goto out_release;
 	}
-	mem_cgroup_commit_charge(page, memcg, false, false);
 out:
 	return ret;
 out_release:
