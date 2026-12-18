@@ -1575,6 +1575,85 @@ unsigned long reclaim_clean_pages_from_list(struct zone *zone,
 	return ret;
 }
 
+/*
+ * 對同一個 node 的頁面串列呼叫 shrink_page_list()，並處理 NR_ISOLATED_*
+ * 計數與未回收頁面的放回。呼叫者已在隔離頁面時把 NR_ISOLATED_* 加上
+ * hpage_nr_pages()，這裡在回收後一次性扣掉。
+ */
+static unsigned long reclaim_node_page_list(struct list_head *node_page_list,
+					    int nid, struct scan_control *sc)
+{
+	struct pglist_data *pgdat = NODE_DATA(nid);
+	unsigned long nr_reclaimed;
+	long nr_anon = 0, nr_file = 0;
+	struct page *page;
+
+	list_for_each_entry(page, node_page_list, lru) {
+		if (page_is_file_cache(page))
+			nr_file += hpage_nr_pages(page);
+		else
+			nr_anon += hpage_nr_pages(page);
+	}
+
+	nr_reclaimed = shrink_page_list(node_page_list, pgdat, sc, 0, NULL,
+					false);
+
+	mod_node_page_state(pgdat, NR_ISOLATED_ANON, -nr_anon);
+	mod_node_page_state(pgdat, NR_ISOLATED_FILE, -nr_file);
+
+	while (!list_empty(node_page_list)) {
+		page = lru_to_page(node_page_list);
+		list_del(&page->lru);
+		putback_lru_page(page);
+	}
+
+	return nr_reclaimed;
+}
+
+/*
+ * reclaim_pages - 回收 madvise(MADV_PAGEOUT) 已隔離的頁面
+ * @page_list: 已由 isolate_lru_page() 隔離、且 NR_ISOLATED_* 已計入的頁面
+ *
+ * 頁面可來自不同 node，依 node 分批呼叫 shrink_page_list()。回傳後
+ * @page_list 為空（無法回收的頁面已放回 LRU）。
+ */
+unsigned long reclaim_pages(struct list_head *page_list)
+{
+	int nid = NUMA_NO_NODE;
+	unsigned long nr_reclaimed = 0;
+	LIST_HEAD(node_page_list);
+	struct page *page;
+	struct scan_control sc = {
+		.gfp_mask = GFP_KERNEL,
+		.priority = DEF_PRIORITY,
+		.may_writepage = 1,
+		.may_unmap = 1,
+		.may_swap = 1,
+	};
+
+	while (!list_empty(page_list)) {
+		page = lru_to_page(page_list);
+		if (nid == NUMA_NO_NODE)
+			nid = page_to_nid(page);
+
+		if (nid == page_to_nid(page)) {
+			ClearPageActive(page);
+			list_move(&page->lru, &node_page_list);
+			continue;
+		}
+
+		nr_reclaimed += reclaim_node_page_list(&node_page_list, nid,
+						       &sc);
+		nid = NUMA_NO_NODE;
+	}
+
+	if (!list_empty(&node_page_list))
+		nr_reclaimed += reclaim_node_page_list(&node_page_list, nid,
+						       &sc);
+
+	return nr_reclaimed;
+}
+
 #ifdef CONFIG_PROCESS_RECLAIM
 unsigned long reclaim_pages_from_list(struct list_head *page_list,
 					struct vm_area_struct *vma)
