@@ -84,6 +84,13 @@ struct cxd224x_dev {
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *gpio_state_active;
 	struct pinctrl_state *gpio_state_suspend;
+	/*
+	 * I2C transfer buffers. The controller may DMA from/to them, so they
+	 * must not live on the (vmapped) stack, and each gets its own cache
+	 * lines. Both are protected by read_mutex.
+	 */
+	unsigned char read_buf[MAX_BUFFER_SIZE] ____cacheline_aligned;
+	unsigned char write_buf[MAX_BUFFER_SIZE] ____cacheline_aligned;
 };
 
 static struct cxd224x_dev *p_cxd224x_dev;
@@ -189,7 +196,7 @@ static ssize_t cxd224x_dev_read(struct file *filp, char __user *buf,
 				  size_t count, loff_t *offset)
 {
 	struct cxd224x_dev *cxd224x_dev = filp->private_data;
-	unsigned char tmp[MAX_BUFFER_SIZE];
+	unsigned char *tmp = cxd224x_dev->read_buf;
 	int total, len, ret;
 	unsigned long flags;
 
@@ -223,13 +230,13 @@ static ssize_t cxd224x_dev_read(struct file *filp, char __user *buf,
 		}
 	} 
 
-	mutex_unlock(&cxd224x_dev->read_mutex);
-
 	if (total > count || copy_to_user(buf, tmp, total)) {
 		dev_err(&cxd224x_dev->client->dev,
 			"failed to copy to user space, total = %d\n", total);
 		total = -EFAULT;
 	}
+
+	mutex_unlock(&cxd224x_dev->read_mutex);
 
 	return total;
 }
@@ -238,7 +245,7 @@ static ssize_t cxd224x_dev_write(struct file *filp, const char __user *buf,
 				   size_t count, loff_t *offset)
 {
 	struct cxd224x_dev *cxd224x_dev = filp->private_data;
-	char tmp[MAX_BUFFER_SIZE];
+	unsigned char *tmp = cxd224x_dev->write_buf;
 	int ret;
 
 	if (count > MAX_BUFFER_SIZE) {
@@ -246,13 +253,15 @@ static ssize_t cxd224x_dev_write(struct file *filp, const char __user *buf,
 		return -ENOMEM;
 	}
 
+	mutex_lock(&cxd224x_dev->read_mutex);
+
 	if (copy_from_user(tmp, buf, count)) {
 		dev_err(&cxd224x_dev->client->dev,
 			"failed to copy from user space\n");
+		mutex_unlock(&cxd224x_dev->read_mutex);
 		return -EFAULT;
 	}
 
-	mutex_lock(&cxd224x_dev->read_mutex);
 	/* Write data */
 
 	ret = i2c_master_send(cxd224x_dev->client, tmp, count);
