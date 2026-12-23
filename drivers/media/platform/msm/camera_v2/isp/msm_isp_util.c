@@ -2122,7 +2122,7 @@ static void msm_isp_enqueue_tasklet_cmd(struct vfe_device *vfe_dev,
 		MSM_VFE_TASKLETQ_SIZE;
 	list_add_tail(&queue_cmd->list, &tasklet->tasklet_q);
 	spin_unlock_irqrestore(&tasklet->tasklet_lock, flags);
-	tasklet_schedule(&tasklet->tasklet);
+	tasklet_hi_schedule(&tasklet->tasklet);
 }
 irqreturn_t msm_isp_process_irq_dual_sync(int irq_num, void *data)
 {
