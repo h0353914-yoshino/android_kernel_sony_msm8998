@@ -4,15 +4,31 @@
  * This driver will control the platform resources that the FPC fingerprint
  * sensor needs to operate. The major things are probing the sensor to check
  * that it is actually connected and let the Kernel know this and with that also
- * enabling and disabling of regulators, sensor reset line, sensor IRQ line.
- *
- * The driver will expose most of its available functionality in sysfs which
- * enables dynamic control of these features from eg. a user space process.
+ * enabling and disabling of regulators, enabling and disabling of platform
+ * clocks, controlling GPIOs such as SPI chip select, sensor reset line, sensor
+ * IRQ line, MISO and MOSI lines.
  *
  * The sensor's IRQ events will be pushed to Kernel's event handling system and
- * are exposed in the drivers event node.
+ * are exposed in the drivers event node. This makes it possible for a user
+ * space process to poll the input node and receive IRQ events easily. Usually
+ * this node is available under /dev/input/eventX where 'X' is a number given by
+ * the event system. A user space process will need to traverse all the event
+ * nodes and ask for its parent's name (through EVIOCGNAME) which should match
+ * the value in device tree named input-device-name.
  *
- * Copyright (c) 2016 Fingerprint Cards AB <tech@fingerprints.com>
+ * This driver will NOT send any SPI commands to the sensor it only controls the
+ * electrical parts.
+ *
+ *
+ * Copyright (c) 2015 Fingerprint Cards AB <tech@fingerprints.com>
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License Version 2
+ * as published by the Free Software Foundation.
+ */
+/*
+ * IOCTL implementation for FPC1145 driver
+ * Copyright (C) 2017 AngeloGioacchino Del Regno <angelogioacchino.delregno@somainline.org>
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License Version 2
@@ -20,16 +36,25 @@
  */
 
 #include <linux/delay.h>
+#include <linux/fs.h>
 #include <linux/gpio.h>
 #include <linux/interrupt.h>
+#include <linux/ioctl.h>
 #include <linux/kernel.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_gpio.h>
-#include <linux/regulator/consumer.h>
 #include <linux/platform_device.h>
-#include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
+#include <linux/poll.h>
+#include <linux/regulator/consumer.h>
+#include <linux/uaccess.h>
+
+#ifdef CONFIG_ARCH_SONY_NILE
+#include "cei_fp_detect.h"
+#endif
 
 #define FPC1145_RESET_LOW_US 1000
 #define FPC1145_RESET_HIGH1_US 100
@@ -39,108 +64,122 @@
 #define PWR_ON_STEP_RANGE2 900
 #define NUM_PARAMS_REG_ENABLE_SET 2
 
-static const char * const pctl_names[] = {
-	"fpc1145_reset_reset",
-	"fpc1145_reset_active",
-	"fpc1145_irq_active",
+#define FPC_IRQPOLL_TIMEOUT_MS 500
+#define FPC_MAX_HAL_PROCESSING_TIME 400
+
+#define FPC_IOC_MAGIC 0x1145
+#define FPC_IOCWPREPARE _IOW(FPC_IOC_MAGIC, 0x01, int)
+#define FPC_IOCWDEVWAKE _IOW(FPC_IOC_MAGIC, 0x02, int)
+#define FPC_IOCWRESET _IOW(FPC_IOC_MAGIC, 0x03, int)
+#define FPC_IOCWAWAKE _IOW(FPC_IOC_MAGIC, 0x04, int)
+#define FPC_IOCRPREPARE _IOR(FPC_IOC_MAGIC, 0x81, int)
+#define FPC_IOCRDEVWAKE _IOR(FPC_IOC_MAGIC, 0x82, int)
+#define FPC_IOCRIRQ _IOR(FPC_IOC_MAGIC, 0x83, int)
+#define FPC_IOCRIRQPOLL _IOR(FPC_IOC_MAGIC, 0x84, int)
+#define FPC_IOCRHWTYPE _IOR(FPC_IOC_MAGIC, 0x85, int)
+
+static const char *const pctl_names[] = {
+	"fpc1145_reset_reset", "fpc1145_reset_active", "fpc1145_irq_active",
+#ifdef CONFIG_ARCH_SONY_LOIRE
+	"fpc1145_ldo_enable",  "fpc1145_ldo_disable",
+#endif
 };
+
+typedef enum {
+	VCC_SPI = 0,
+#ifndef CONFIG_ARCH_SONY_LOIRE
+	VDD_ANA,
+	VDD_IO,
+#endif
+	FPC_VREG_MAX,
+} fpc_rails_t;
 
 struct vreg_config {
 	char *name;
 	unsigned long vmin;
 	unsigned long vmax;
 	int ua_load;
+	bool is_optional;
 };
 
-enum vreg {
-	VDD_ANA,
-	VDD_SPI,
-	VDD_IO,
-};
-
-static struct vreg_config vreg_conf[] = {
-	[VDD_ANA] = { "vdd_ana", 1800000UL, 1800000UL, 6000, },
-	[VDD_SPI] = { "vcc_spi", 1800000UL, 1800000UL, 10, },
-	[VDD_IO] = { "vdd_io", 1800000UL, 1800000UL, 6000, },
+static const struct vreg_config vreg_conf[] = {
+	{ "vcc_spi", 1800000UL, 1800000UL, 10, true },
+#ifndef CONFIG_ARCH_SONY_LOIRE
+	{ "vdd_ana", 1800000UL, 1800000UL, 6000, false },
+	{ "vdd_io", 1800000UL, 1800000UL, 6000, true },
+#endif
 };
 
 struct fpc1145_data {
+	struct miscdevice misc;
 	struct device *dev;
 	struct pinctrl *fingerprint_pinctrl;
 	struct pinctrl_state *pinctrl_state[ARRAY_SIZE(pctl_names)];
 	struct regulator *vreg[ARRAY_SIZE(vreg_conf)];
 
 	int irq_gpio;
-	int rst_gpio;
+#ifdef CONFIG_ARCH_SONY_LOIRE
 	int ldo_gpio;
+#endif
+
+	int irq;
+	bool irq_fired;
+	wait_queue_head_t irq_evt;
+
+	struct mutex intrpoll_lock;
 	struct mutex lock;
 	bool prepared;
-	atomic_t wakeup_enabled;
-	bool pm_wakeup;
-	bool vcc_spi;
-	bool vdd_io;
-	bool vdd_ana;
 };
 
-static irqreturn_t fpc1145_irq_handler(int irq, void *handle);
+struct fpc1145_awake_args {
+	int awake;
+	unsigned int timeout;
+};
 
-static int vreg_setup(struct fpc1145_data *fpc1145, const char *name,
-	bool enable)
+struct fpc1145_data *to_fpc1145_data(struct file *fp)
 {
-	size_t i;
+	struct miscdevice *md = (struct miscdevice *)fp->private_data;
+
+	return container_of(md, struct fpc1145_data, misc);
+}
+
+static int vreg_setup(struct fpc1145_data *fpc1145, fpc_rails_t fpc_rail,
+		      bool enable)
+{
 	int rc;
-	struct regulator *vreg;
+	struct regulator *vreg = fpc1145->vreg[fpc_rail];
 	struct device *dev = fpc1145->dev;
 
-	for (i = 0; i < ARRAY_SIZE(fpc1145->vreg); i++) {
-		const char *n = vreg_conf[i].name;
+	if (!vreg)
+		return -EINVAL;
 
-		if (!strncmp(n, name, strlen(n)))
-			goto found;
-	}
-	dev_err(dev, "Regulator %s not found\n", name);
-	return -EINVAL;
-found:
-	vreg = fpc1145->vreg[i];
 	if (enable) {
-		if (!vreg) {
-			vreg = regulator_get(dev, name);
-			if (IS_ERR(vreg)) {
-				dev_err(dev, "Unable to get %s\n", name);
-				return PTR_ERR(vreg);
-			}
-		}
 		if (regulator_count_voltages(vreg) > 0) {
-			rc = regulator_set_voltage(vreg, vreg_conf[i].vmin,
-					vreg_conf[i].vmax);
+			rc = regulator_set_voltage(vreg,
+						   vreg_conf[fpc_rail].vmin,
+						   vreg_conf[fpc_rail].vmax);
 			if (rc)
 				dev_err(dev,
 					"Unable to set voltage on %s, %d\n",
-					name, rc);
+					vreg_conf[fpc_rail].name, rc);
 		}
-		rc = regulator_set_load(vreg, vreg_conf[i].ua_load);
+		rc = regulator_set_load(vreg, vreg_conf[fpc_rail].ua_load);
 		if (rc < 0)
 			dev_err(dev, "Unable to set current on %s, %d\n",
-					name, rc);
+				vreg_conf[fpc_rail].name, rc);
 		rc = regulator_enable(vreg);
 		if (rc) {
-			dev_err(dev, "error enabling %s: %d\n", name, rc);
-			regulator_put(vreg);
-			vreg = NULL;
+			dev_err(dev, "error enabling %s: %d\n",
+				vreg_conf[fpc_rail].name, rc);
 		}
-		fpc1145->vreg[i] = vreg;
-		dev_dbg(dev, "Vreg %s enable OK\n", name);
 	} else {
-		if (vreg) {
-			if (regulator_is_enabled(vreg)) {
-				regulator_disable(vreg);
-				dev_dbg(dev, "disabled %s\n", name);
-			}
-			regulator_put(vreg);
-			fpc1145->vreg[i] = NULL;
+		if (regulator_is_enabled(vreg)) {
+			regulator_disable(vreg);
+			dev_dbg(dev, "disabled %s\n", vreg_conf[fpc_rail].name);
 		}
 		rc = 0;
 	}
+
 	return rc;
 }
 
@@ -167,7 +206,7 @@ static int select_pin_ctl(struct fpc1145_data *fpc1145, const char *name)
 
 		if (!strncmp(n, name, strlen(n))) {
 			rc = pinctrl_select_state(fpc1145->fingerprint_pinctrl,
-					fpc1145->pinctrl_state[i]);
+						  fpc1145->pinctrl_state[i]);
 			if (rc)
 				dev_err(dev, "cannot select '%s'\n", name);
 			else
@@ -180,38 +219,6 @@ static int select_pin_ctl(struct fpc1145_data *fpc1145, const char *name)
 exit:
 	return rc;
 }
-
-static ssize_t pinctl_set(struct device *dev,
-	struct device_attribute *attr, const char *buf, size_t count)
-{
-	struct fpc1145_data *fpc1145 = dev_get_drvdata(dev);
-	int rc = select_pin_ctl(fpc1145, buf);
-
-	return rc ? rc : count;
-}
-static DEVICE_ATTR(pinctl_set, S_IWUSR, NULL, pinctl_set);
-
-static ssize_t regulator_enable_set(struct device *dev,
-	struct device_attribute *attr, const char *buf, size_t count)
-{
-	struct fpc1145_data *fpc1145 = dev_get_drvdata(dev);
-	char op;
-	char name[16];
-	int rc;
-	bool enable;
-
-	if (NUM_PARAMS_REG_ENABLE_SET != sscanf(buf, "%15s,%c", name, &op))
-		return -EINVAL;
-	if (op == 'e')
-		enable = true;
-	else if (op == 'd')
-		enable = false;
-	else
-		return -EINVAL;
-	rc = vreg_setup(fpc1145, name, enable);
-	return rc ? rc : count;
-}
-static DEVICE_ATTR(regulator_enable, S_IWUSR, NULL, regulator_enable_set);
 
 static int hw_reset(struct fpc1145_data *fpc1145)
 {
@@ -239,20 +246,6 @@ exit:
 	return rc;
 }
 
-static ssize_t hw_reset_set(struct device *dev,
-	struct device_attribute *attr, const char *buf, size_t count)
-{
-	int rc;
-	struct fpc1145_data *fpc1145 = dev_get_drvdata(dev);
-
-	if (!strncmp(buf, "reset", strlen("reset")))
-		rc = hw_reset(fpc1145);
-	else
-		return -EINVAL;
-	return rc ? rc : count;
-}
-static DEVICE_ATTR(hw_reset, S_IWUSR, NULL, hw_reset_set);
-
 /**
  * Will setup clocks, GPIOs, and regulators to correctly initialize the touch
  * sensor to be ready for work.
@@ -271,57 +264,49 @@ static int device_prepare(struct fpc1145_data *fpc1145, bool enable)
 
 	mutex_lock(&fpc1145->lock);
 	if (enable && !fpc1145->prepared) {
-
 		fpc1145->prepared = true;
 		select_pin_ctl(fpc1145, "fpc1145_reset_reset");
 
-		if (fpc1145->vcc_spi) {
-			rc = vreg_setup(fpc1145, "vcc_spi", true);
-			if (rc)
-				goto exit;
-		}
+		rc = vreg_setup(fpc1145, VCC_SPI, true);
+		if (rc)
+			goto exit;
 
-		if (fpc1145->vdd_io) {
-			rc = vreg_setup(fpc1145, "vdd_io", true);
-			if (rc)
-				goto exit_1;
-		}
+#ifdef CONFIG_ARCH_SONY_LOIRE
+		(void)select_pin_ctl(fpc1145, "fpc1145_ldo_enable");
+#else
+		rc = vreg_setup(fpc1145, VDD_IO, true);
+		if (rc)
+			goto exit_1;
 
-		if (fpc1145->vdd_ana) {
-			rc = vreg_setup(fpc1145, "vdd_ana", true);
-			if (rc)
-				goto exit_2;
-		}
-
-		if (fpc1145->ldo_gpio != -1)
-			gpio_set_value(fpc1145->ldo_gpio, 1);
+		rc = vreg_setup(fpc1145, VDD_ANA, true);
+		if (rc)
+			goto exit_2;
+#endif
 
 		usleep_range(PWR_ON_STEP_SLEEP,
-				PWR_ON_STEP_SLEEP + PWR_ON_STEP_RANGE2);
+			     PWR_ON_STEP_SLEEP + PWR_ON_STEP_RANGE2);
 
 		(void)select_pin_ctl(fpc1145, "fpc1145_reset_active");
 		usleep_range(PWR_ON_STEP_SLEEP,
-				PWR_ON_STEP_SLEEP + PWR_ON_STEP_RANGE1);
+			     PWR_ON_STEP_SLEEP + PWR_ON_STEP_RANGE1);
 
 	} else if (!enable && fpc1145->prepared) {
 		rc = 0;
 
 		(void)select_pin_ctl(fpc1145, "fpc1145_reset_reset");
 		usleep_range(PWR_ON_STEP_SLEEP,
-				PWR_ON_STEP_SLEEP + PWR_ON_STEP_RANGE2);
+			     PWR_ON_STEP_SLEEP + PWR_ON_STEP_RANGE2);
 
-		if (fpc1145->ldo_gpio != -1)
-			gpio_set_value(fpc1145->ldo_gpio, 0);
-
-		if (fpc1145->vdd_ana)
-			(void)vreg_setup(fpc1145, "vdd_ana", false);
-exit_2:
-		if (fpc1145->vdd_io)
-			(void)vreg_setup(fpc1145, "vdd_io", false);
-exit_1:
-		if (fpc1145->vcc_spi)
-			(void)vreg_setup(fpc1145, "vcc_spi", false);
-exit:
+#ifdef CONFIG_ARCH_SONY_LOIRE
+		(void)select_pin_ctl(fpc1145, "fpc1145_ldo_disable");
+#else
+		(void)vreg_setup(fpc1145, VDD_ANA, false);
+	exit_2:
+		(void)vreg_setup(fpc1145, VDD_IO, false);
+	exit_1:
+#endif
+		(void)vreg_setup(fpc1145, VCC_SPI, false);
+	exit:
 		fpc1145->prepared = false;
 	} else {
 		rc = 0;
@@ -330,175 +315,205 @@ exit:
 	return rc;
 }
 
-static ssize_t device_prepare_set(struct device *dev,
-	struct device_attribute *attr, const char *buf, size_t count)
+static int fpc1145_device_open(struct inode *inode, struct file *fp)
 {
-	int rc;
-	struct fpc1145_data *fpc1145 = dev_get_drvdata(dev);
-
-	if (!strncmp(buf, "enable", strlen("enable")))
-		rc = device_prepare(fpc1145, true);
-	else if (!strncmp(buf, "disable", strlen("disable")))
-		rc = device_prepare(fpc1145, false);
-	else
-		return -EINVAL;
-	return rc ? rc : count;
+	struct fpc1145_data *fpc1145 = to_fpc1145_data(fp);
+	pm_wakeup_event(fpc1145->dev, 1);
+	return 0;
 }
-static DEVICE_ATTR(spi_prepare, S_IWUSR, NULL, device_prepare_set);
 
-/**
- * sysfs node for controlling whether the driver is allowed
- * to wake up the platform on interrupt.
- */
-static ssize_t wakeup_enable_set(struct device *dev,
-	struct device_attribute *attr, const char *buf, size_t count)
+static int fpc1145_device_release(struct inode *inode, struct file *fp)
 {
-	struct fpc1145_data *fpc1145 = dev_get_drvdata(dev);
+	struct fpc1145_data *fpc1145 = to_fpc1145_data(fp);
+	pm_relax(fpc1145->dev);
+	return 0;
+}
 
-	if (fpc1145->pm_wakeup) {
-		if (!strncmp(buf, "enable", strlen("enable"))) {
-			dev_info(fpc1145->dev, "%s enable\n", __func__);
-			atomic_set(&fpc1145->wakeup_enabled, 1);
-			pm_relax(fpc1145->dev);
-		} else if (!strncmp(buf, "disable", strlen("disable"))) {
-			dev_info(fpc1145->dev, "%s disable\n", __func__);
-			atomic_set(&fpc1145->wakeup_enabled, 0);
-		} else
-			return -EINVAL;
+static inline void fpc1145_enable_irq_if_disabled(struct fpc1145_data *fpc1145)
+{
+	mutex_lock(&fpc1145->intrpoll_lock);
+
+	/* Enable the irq if not enabled: */
+	if (fpc1145->irq_fired) {
+		fpc1145->irq_fired = false;
+		dev_dbg(fpc1145->dev, "%s: enabling irq\n", __func__);
+		enable_irq(fpc1145->irq);
 	}
-	return count;
-}
-static DEVICE_ATTR(wakeup_enable, S_IWUSR, NULL, wakeup_enable_set);
 
-static ssize_t wake_lock_set(struct device *dev,
-	struct device_attribute *attr, const char *buf, size_t count)
-{
-	struct fpc1145_data *fpc1145 = dev_get_drvdata(dev);
-	int rc;
-	int ms;
-
-	rc = kstrtoint(buf, 10, &ms);
-	if (!rc) {
-		if (ms > 0) {
-			dev_dbg(fpc1145->dev, "%s for %d\n",
-					__func__, ms);
-			pm_wakeup_event(fpc1145->dev, ms);
-		} else if (!ms) {
-			dev_dbg(fpc1145->dev, "%s\n", __func__);
-			pm_stay_awake(fpc1145->dev);
-		} else if (ms < 0) {
-			dev_dbg(fpc1145->dev, "%s relax\n", __func__);
-			pm_relax(fpc1145->dev);
-		}
-	}
-	return rc ? rc : count;
-}
-static DEVICE_ATTR(wake_lock, S_IWUSR, NULL, wake_lock_set);
-
-static ssize_t pm_wakeup_get(struct device *device,
-	struct device_attribute *attribute,
-	char *buffer)
-{
-	struct fpc1145_data *fpc1145 = dev_get_drvdata(device);
-
-	return scnprintf(buffer, PAGE_SIZE, "%s\n",
-			fpc1145->pm_wakeup ? "enabled" : "disabled");
+	mutex_unlock(&fpc1145->intrpoll_lock);
 }
 
-static ssize_t pm_wakeup_set(struct device *device,
-	struct device_attribute *attribute,
-	const char *buffer, size_t count)
+static long fpc1145_device_ioctl(struct file *fp, unsigned int cmd,
+				 unsigned long arg)
 {
-	struct fpc1145_data *fpc1145 = dev_get_drvdata(device);
-	bool enable;
+	int8_t val = 0;
+	int rc = -EINVAL;
+	unsigned int timeout = 0;
+	struct fpc1145_awake_args awake_args;
+	void __user *usr = (void __user *)arg;
+	struct fpc1145_data *fpc1145 = to_fpc1145_data(fp);
 
-	if (!strncmp(buffer, "enable", strlen("enable")))
-		enable = true;
-	else if (!strncmp(buffer, "disable", strlen("disable")))
-		enable = false;
-	else
-		return -EINVAL;
-
-	if (enable != fpc1145->pm_wakeup) {
-		dev_dbg(fpc1145->dev, "%s enable = %d\n", __func__,
-				enable);
-		fpc1145->pm_wakeup = enable;
-		if (enable) {
-			enable_irq_wake(gpio_to_irq(fpc1145->irq_gpio));
+	switch (cmd) {
+	case FPC_IOCWPREPARE:
+		dev_dbg(fpc1145->dev, "%s device\n",
+			(arg == 0 ? "Unpreparing" : "Preparing"));
+		rc = device_prepare(fpc1145, !!arg);
+		break;
+	case FPC_IOCWDEVWAKE:
+		dev_dbg(fpc1145->dev, "Setting devwake %lu\n", arg);
+		dev_dbg(fpc1145->dev, "WDEVWAKE Not implemented.\n");
+		break;
+	case FPC_IOCWRESET:
+		dev_dbg(fpc1145->dev, "Resetting device\n");
+		rc = hw_reset(fpc1145);
+		break;
+	case FPC_IOCWAWAKE:
+		rc = copy_from_user(&awake_args,
+				    (struct fpc1145_awake_args *)usr,
+				    sizeof(awake_args));
+		if (rc)
+			break;
+		timeout = min(awake_args.timeout,
+			      (unsigned int)FPC_MAX_HAL_PROCESSING_TIME);
+		if (awake_args.awake) {
+			dev_dbg(fpc1145->dev, "Extending wakelock for %dms\n",
+				timeout);
+			pm_wakeup_event(fpc1145->dev, timeout);
 		} else {
-			atomic_set(&fpc1145->wakeup_enabled, 0);
-			disable_irq_wake(gpio_to_irq(fpc1145->irq_gpio));
+			dev_dbg(fpc1145->dev, "Relaxing wakelock\n");
 			pm_relax(fpc1145->dev);
 		}
+		break;
+	case FPC_IOCRPREPARE:
+		rc = put_user((int8_t)fpc1145->prepared, (int *)usr);
+		break;
+	case FPC_IOCRDEVWAKE:
+		dev_dbg(fpc1145->dev, "RDEVWAKE Not implemented.\n");
+		break;
+	case FPC_IOCRIRQ:
+		val = gpio_get_value(fpc1145->irq_gpio);
+		rc = put_user(val, (int *)usr);
+		break;
+	case FPC_IOCRIRQPOLL:
+		val = gpio_get_value(fpc1145->irq_gpio);
+		if (val) {
+			/* We don't need to wait: IRQ has already fired */
+			rc = put_user(val, (int *)usr);
+			return rc;
+		}
+
+		fpc1145_enable_irq_if_disabled(fpc1145);
+
+		rc = wait_event_interruptible_timeout(
+			fpc1145->irq_evt, fpc1145->irq_fired,
+			msecs_to_jiffies(FPC_IRQPOLL_TIMEOUT_MS));
+		if (rc == -ERESTARTSYS)
+			return rc;
+
+		val = gpio_get_value(fpc1145->irq_gpio);
+		if (val)
+			pm_wakeup_event(fpc1145->dev,
+					FPC_MAX_HAL_PROCESSING_TIME);
+
+		rc = put_user(val, (int *)usr);
+		break;
+#ifdef CONFIG_ARCH_SONY_NILE
+	case FPC_IOCRHWTYPE:
+		rc = put_user((int)FP_HW_TYPE_FPC, (int *)usr);
+		break;
+#endif
+	default:
+		rc = -ENOIOCTLCMD;
+		dev_err(fpc1145->dev, "Unknown IOCTL 0x%x.\n", cmd);
+		break;
 	}
-	return count;
-}
-static DEVICE_ATTR(pm_wakeup, S_IRUGO | S_IWUSR, pm_wakeup_get, pm_wakeup_set);
 
-/**
- * sysf node to check the interrupt status of the sensor, the interrupt
- * handler should perform sysf_notify to allow userland to poll the node.
- */
-static ssize_t irq_get(struct device *device,
-	struct device_attribute *attribute,
-	char *buffer)
+	return rc;
+}
+
+static unsigned int fpc1145_poll_interrupt(struct file *fp,
+					   struct poll_table_struct *wait)
 {
-	struct fpc1145_data *fpc1145 = dev_get_drvdata(device);
-	int irq = gpio_get_value(fpc1145->irq_gpio);
+	int val = 0;
+	struct fpc1145_data *fpc1145 = to_fpc1145_data(fp);
+	struct device *dev = fpc1145->dev;
 
-	return scnprintf(buffer, PAGE_SIZE, "%i\n", irq);
+	/* Add current file to the waiting list */
+	poll_wait(fp, &fpc1145->irq_evt, wait);
+
+	val = gpio_get_value(fpc1145->irq_gpio);
+	if (val) {
+		dev_dbg(dev, "gpio triggered\n");
+		pm_wakeup_event(dev, FPC_MAX_HAL_PROCESSING_TIME);
+		return POLLIN | POLLRDNORM;
+	}
+
+	/*
+	 * Nothing happened yet; make the poll wait for irq_evt.
+	 * The wakelock can be relaxed preemptively, as no processing has to
+	 * be done until the next wake-enabled IRQ fires.
+	 */
+	fpc1145_enable_irq_if_disabled(fpc1145);
+	pm_relax(dev);
+
+	return 0;
 }
 
-
-/**
- * writing to the irq node will just drop a printk message
- * and return success, used for latency measurement.
- */
-static ssize_t irq_ack(struct device *device,
-	struct device_attribute *attribute,
-	const char *buffer, size_t count)
+static int fpc1145_device_suspend(struct device *dev)
 {
-	struct fpc1145_data *fpc1145 = dev_get_drvdata(device);
+	struct fpc1145_data *fpc1145 = dev_get_drvdata(dev);
 
-	dev_dbg(fpc1145->dev, "%s\n", __func__);
-	return count;
+	dev_dbg(dev, "Suspending device\n");
+
+	/* Wakeup when finger detected */
+	enable_irq_wake(fpc1145->irq);
+
+	return 0;
 }
 
-static DEVICE_ATTR(irq, S_IRUSR | S_IWUSR, irq_get, irq_ack);
+static int fpc1145_device_resume(struct device *dev)
+{
+	struct fpc1145_data *fpc1145 = dev_get_drvdata(dev);
 
-static struct attribute *attributes[] = {
-	&dev_attr_pinctl_set.attr,
-	&dev_attr_spi_prepare.attr,
-	&dev_attr_regulator_enable.attr,
-	&dev_attr_hw_reset.attr,
-	&dev_attr_wakeup_enable.attr,
-	&dev_attr_pm_wakeup.attr,
-	&dev_attr_irq.attr,
-	&dev_attr_wake_lock.attr,
-	NULL
-};
+	dev_dbg(dev, "Resuming device\n");
 
-static const struct attribute_group attribute_group = {
-	.attrs = attributes,
+	disable_irq_wake(fpc1145->irq);
+
+	return 0;
+}
+
+static const struct file_operations fpc1145_device_fops = {
+	.owner = THIS_MODULE,
+	.llseek = no_llseek,
+	.open = fpc1145_device_open,
+	.release = fpc1145_device_release,
+	.unlocked_ioctl = fpc1145_device_ioctl,
+	.compat_ioctl = fpc1145_device_ioctl,
+	.poll = fpc1145_poll_interrupt,
 };
 
 static irqreturn_t fpc1145_irq_handler(int irq, void *handle)
 {
 	struct fpc1145_data *fpc1145 = handle;
 
-	if (atomic_read(&fpc1145->wakeup_enabled)) {
-		pm_stay_awake(fpc1145->dev);
-		dev_info(fpc1145->dev, "%s: wakeup mode\n", __func__);
-	} else {
-		dev_dbg(fpc1145->dev, "%s\n", __func__);
-	}
-	sysfs_notify(&fpc1145->dev->kobj, NULL, dev_attr_irq.attr.name);
+	mutex_lock(&fpc1145->intrpoll_lock);
+
+	dev_dbg(fpc1145->dev, "%s: gpio=%d\n", __func__,
+			gpio_get_value(fpc1145->irq_gpio));
+
+	fpc1145->irq_fired = true;
+
+	disable_irq_nosync(fpc1145->irq);
+	pm_wakeup_event(fpc1145->dev, FPC_MAX_HAL_PROCESSING_TIME);
+	wake_up_interruptible(&fpc1145->irq_evt);
+
+	mutex_unlock(&fpc1145->intrpoll_lock);
 
 	return IRQ_HANDLED;
 }
 
 static int fpc1145_request_named_gpio(struct fpc1145_data *fpc1145,
-	const char *label, int *gpio)
+				      const char *label, int *gpio)
 {
 	struct device *dev = fpc1145->dev;
 	struct device_node *np = dev->of_node;
@@ -518,6 +533,30 @@ static int fpc1145_request_named_gpio(struct fpc1145_data *fpc1145,
 	return 0;
 }
 
+static int fpc1145_get_regulators(struct fpc1145_data *fpc1145)
+{
+	struct device *dev = fpc1145->dev;
+	unsigned short i = 0;
+
+	for (i = 0; i < FPC_VREG_MAX; i++) {
+		if (!vreg_conf[i].is_optional)
+			fpc1145->vreg[i] = devm_regulator_get_optional(
+				dev, vreg_conf[i].name);
+		else
+			fpc1145->vreg[i] =
+				devm_regulator_get(dev, vreg_conf[i].name);
+
+		if (IS_ERR_OR_NULL(fpc1145->vreg[i])) {
+			fpc1145->vreg[i] = NULL;
+			dev_err(dev, "CRITICAL: Cannot get %s regulator.\n",
+				vreg_conf[i].name);
+			return -EINVAL;
+		}
+	}
+
+	return 0;
+}
+
 static int fpc1145_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -525,17 +564,26 @@ static int fpc1145_probe(struct platform_device *pdev)
 	size_t i;
 	int irqf;
 	struct device_node *np = dev->of_node;
-	u32 v;
+#ifdef CONFIG_ARCH_SONY_NILE
+	int hw_type;
+#endif
 
-	struct fpc1145_data *fpc1145 = devm_kzalloc(dev, sizeof(*fpc1145),
-			GFP_KERNEL);
+	struct fpc1145_data *fpc1145 =
+		devm_kzalloc(dev, sizeof(*fpc1145), GFP_KERNEL);
 	if (!fpc1145) {
 		rc = -ENOMEM;
 		goto exit;
 	}
 
+	fpc1145->misc = (struct miscdevice){
+		.minor = MISC_DYNAMIC_MINOR,
+		.name = "fingerprint",
+		.fops = &fpc1145_device_fops,
+	};
+
 	fpc1145->dev = dev;
 	platform_set_drvdata(pdev, fpc1145);
+	dev_set_drvdata(fpc1145->dev, fpc1145);
 
 	if (!np) {
 		dev_err(dev, "no of node found\n");
@@ -543,34 +591,38 @@ static int fpc1145_probe(struct platform_device *pdev)
 		goto exit;
 	}
 
+	rc = fpc1145_get_regulators(fpc1145);
+	if (rc)
+		goto exit;
+
+#ifdef CONFIG_ARCH_SONY_NILE
+	rc = vreg_setup(fpc1145, VDD_ANA, true);
+	if (rc)
+		goto exit;
+
+	hw_type = cei_fp_module_detect();
+
+	(void)vreg_setup(fpc1145, VDD_ANA, false);
+
+	if (hw_type != FP_HW_TYPE_FPC) {
+		dev_info(dev, "FPC sensor not found, bailing out\n");
+		rc = -ENODEV;
+		goto exit;
+	}
+
+	dev_info(dev, "Detected FPC sensor\n");
+#endif
+
 	rc = fpc1145_request_named_gpio(fpc1145, "fpc,gpio_irq",
-			&fpc1145->irq_gpio);
+					&fpc1145->irq_gpio);
 	if (rc)
 		goto exit;
-	rc = fpc1145_request_named_gpio(fpc1145, "fpc,gpio_rst",
-			&fpc1145->rst_gpio);
+#ifdef CONFIG_ARCH_SONY_LOIRE
+	rc = fpc1145_request_named_gpio(fpc1145, "fpc,gpio_ldo",
+					&fpc1145->ldo_gpio);
 	if (rc)
 		goto exit;
-	rc = fpc1145_request_named_gpio(fpc1145, "gpio_ldo_enabe",
-			&fpc1145->ldo_gpio);
-	if (rc)
-		fpc1145->ldo_gpio = -1;
-
-
-	fpc1145->vcc_spi = of_property_read_bool(dev->of_node,
-			"vcc_spi-supply");
-	fpc1145->vdd_io = of_property_read_bool(dev->of_node,
-			"vdd_io-supply");
-	fpc1145->vdd_ana = of_property_read_bool(dev->of_node,
-			"vdd_ana-supply");
-	if (!of_property_read_u32(dev->of_node, "vdd_ana-min-uV", &v)) {
-		vreg_conf[VDD_ANA].vmin = v;
-		dev_info(dev, "vdd_ana-min-uV %u\n", v);
-	}
-	if (!of_property_read_u32(dev->of_node, "vdd_ana-max-uV", &v)) {
-		vreg_conf[VDD_ANA].vmax = v;
-		dev_info(dev, "vdd_ana-max-uV %u\n", v);
-	}
+#endif
 
 	fpc1145->fingerprint_pinctrl = devm_pinctrl_get(dev);
 	if (IS_ERR(fpc1145->fingerprint_pinctrl)) {
@@ -605,30 +657,37 @@ static int fpc1145_probe(struct platform_device *pdev)
 	if (rc)
 		goto exit;
 
-	irqf = IRQF_TRIGGER_RISING | IRQF_ONESHOT;
+	irqf = IRQF_TRIGGER_HIGH | IRQF_ONESHOT;
 	mutex_init(&fpc1145->lock);
-	rc = devm_request_threaded_irq(dev, gpio_to_irq(fpc1145->irq_gpio),
-			NULL, fpc1145_irq_handler, irqf,
-			dev_name(dev), fpc1145);
+	mutex_init(&fpc1145->intrpoll_lock);
+
+	device_init_wakeup(dev, true);
+	init_waitqueue_head(&fpc1145->irq_evt);
+	fpc1145->irq_fired = false;
+
+	fpc1145->irq = gpio_to_irq(fpc1145->irq_gpio);
+	rc = devm_request_threaded_irq(dev, fpc1145->irq, NULL,
+				       fpc1145_irq_handler, irqf, dev_name(dev),
+				       fpc1145);
 	if (rc) {
 		dev_err(dev, "could not request irq %d\n",
-				gpio_to_irq(fpc1145->irq_gpio));
+			gpio_to_irq(fpc1145->irq_gpio));
 		goto exit;
 	}
 	dev_dbg(dev, "requested irq %d\n", gpio_to_irq(fpc1145->irq_gpio));
-
-	rc = sysfs_create_group(&dev->kobj, &attribute_group);
-	if (rc) {
-		dev_err(dev, "could not create sysfs\n");
-		goto exit;
-	}
+	enable_irq_wake(fpc1145->irq);
 
 	if (of_property_read_bool(dev->of_node, "fpc,enable-on-boot")) {
 		dev_info(dev, "Enabling hardware\n");
 		(void)device_prepare(fpc1145, true);
 	}
-	device_init_wakeup(fpc1145->dev, true);
+
+	rc = misc_register(&fpc1145->misc);
+	if (!rc)
+		goto exit;
+
 	dev_info(dev, "%s: ok\n", __func__);
+
 exit:
 	return rc;
 }
@@ -637,33 +696,40 @@ static int fpc1145_remove(struct platform_device *pdev)
 {
 	struct fpc1145_data *fpc1145 = platform_get_drvdata(pdev);
 
-	if (fpc1145->pm_wakeup)
-		disable_irq_wake(gpio_to_irq(fpc1145->irq_gpio));
 	device_init_wakeup(fpc1145->dev, false);
-	sysfs_remove_group(&pdev->dev.kobj, &attribute_group);
 	mutex_destroy(&fpc1145->lock);
-	if (fpc1145->vdd_io)
-		(void)vreg_setup(fpc1145, "vdd_io", false);
-	if (fpc1145->vcc_spi)
-		(void)vreg_setup(fpc1145, "vcc_spi", false);
-	if (fpc1145->vdd_ana)
-		(void)vreg_setup(fpc1145, "vdd_ana", false);
+#ifdef CONFIG_ARCH_SONY_LOIRE
+	(void)vreg_setup(fpc1145, VCC_SPI, false);
+#else
+	(void)vreg_setup(fpc1145, VDD_IO, false);
+	(void)vreg_setup(fpc1145, VCC_SPI, false);
+	(void)vreg_setup(fpc1145, VDD_ANA, false);
+#endif
+
 	dev_info(&pdev->dev, "%s\n", __func__);
 	return 0;
 }
 
 static struct of_device_id fpc1145_of_match[] = {
-	{ .compatible = "fpc,fpc1020", },
-	{ .compatible = "fpc,fpc1145", },
+	{
+		.compatible = "fpc,fpc1020",
+	},
+	{
+		.compatible = "fpc,fpc1145",
+	},
 	{}
 };
 MODULE_DEVICE_TABLE(of, fpc1145_of_match);
+
+static SIMPLE_DEV_PM_OPS(fpc1145_pm_ops, fpc1145_device_suspend,
+			 fpc1145_device_resume);
 
 static struct platform_driver fpc1145_driver = {
 	.driver = {
 		.name = "fpc1145",
 		.owner = THIS_MODULE,
 		.of_match_table = fpc1145_of_match,
+		.pm = &fpc1145_pm_ops,
 	},
 	.probe = fpc1145_probe,
 	.remove = fpc1145_remove,
@@ -690,6 +756,6 @@ module_init(fpc1145_init);
 module_exit(fpc1145_exit);
 
 MODULE_LICENSE("GPL v2");
-MODULE_AUTHOR("Aleksej Makarov <aleksej.makarov@sonymobile.com>");
+MODULE_AUTHOR("Aleksej Makarov");
 MODULE_AUTHOR("Henrik Tillman <henrik.tillman@fingerprints.com>");
 MODULE_DESCRIPTION("FPC1145 Fingerprint sensor device driver.");
